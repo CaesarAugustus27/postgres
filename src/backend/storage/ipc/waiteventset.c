@@ -1631,6 +1631,11 @@ WaitEventSetWaitBlock(WaitEventSet *set, int cur_timeout,
 		 * up this handle to receive notifications, and before entering the
 		 * sleep.
 		 *
+		 * The FD_CLOSE for a connection reset can be lost in the same way, so
+		 * if the peek fails with something other than WSAEWOULDBLOCK, return
+		 * a read-ready indication to let our caller deal with the error
+		 * condition.
+		 *
 		 * XXX If we had one event handle for the lifetime of a socket, we
 		 * wouldn't need this.
 		 */
@@ -1640,11 +1645,14 @@ WaitEventSetWaitBlock(WaitEventSet *set, int cur_timeout,
 			WSABUF		buf;
 			DWORD		received;
 			DWORD		flags;
+			int			r;
 
 			buf.buf = &c;
 			buf.len = 1;
 			flags = MSG_PEEK;
-			if (WSARecv(cur_event->fd, &buf, 1, &received, &flags, NULL, NULL) == 0)
+
+			r = WSARecv(cur_event->fd, &buf, 1, &received, &flags, NULL, NULL);
+			if (r == 0 || WSAGetLastError() != WSAEWOULDBLOCK)
 			{
 				occurred_events->pos = cur_event->pos;
 				occurred_events->user_data = cur_event->user_data;
