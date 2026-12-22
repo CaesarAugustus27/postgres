@@ -1071,9 +1071,9 @@ include_dir 'conf.d'
         the kernel reports that the connection is closed.
        </para>
        <para>
-        This option relies on kernel events exposed by Linux, macOS, illumos
-        and the BSD family of operating systems, and is not currently available
-        on other systems.
+        This option relies on kernel events exposed by Linux, macOS, illumos,
+        the BSD family of operating systems, Windows 11 and Windows Server 2022
+        or later, and is not currently available on other systems.
        </para>
        <para>
         If the value is specified without units, it is taken as milliseconds.

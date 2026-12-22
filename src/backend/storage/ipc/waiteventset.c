@@ -36,6 +36,11 @@
  *
  * The Windows implementation uses Windows events that are inherited by all
  * postmaster child processes. There's no need for the self-pipe trick there.
+ * It has two ways to wait for sockets, chosen at run time.  The preferred one
+ * asks for level-triggered notifications with ProcessSocketNotifications(),
+ * which needs Windows 11 or Windows Server 2022.  Older versions fall back to
+ * WSAEventSelect(), whose events describe changes rather than the current
+ * state.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -114,6 +119,16 @@
 #endif
 #endif
 
+/*
+ * On Windows, ProcessSocketNotifications() is used if the headers know about
+ * it and the running system has it.  For testing, WAIT_USE_WIN32_EVENTS can be
+ * defined to behave like on a system that doesn't.
+ */
+#if defined(WAIT_USE_WIN32) && defined(SOCK_NOTIFY_OP_ENABLE) && \
+	!defined(WAIT_USE_WIN32_EVENTS)
+#define WAIT_USE_WIN32_NOTIFY
+#endif
+
 /* typedef in waiteventset.h */
 struct WaitEventSet
 {
@@ -161,15 +176,40 @@ struct WaitEventSet
 	/*
 	 * Array of windows events. The first element always contains
 	 * pgwin32_signal_event, so the remaining elements are offset by one (i.e.
-	 * event->pos + 1).
+	 * event->pos + 1).  Not used with ProcessSocketNotifications().
 	 */
 	HANDLE	   *handles;
+#ifdef WAIT_USE_WIN32_NOTIFY
+	/* arguments for ProcessSocketNotifications(), allocate once */
+	SOCK_NOTIFY_REGISTRATION *registrations;
+	OVERLAPPED_ENTRY *notifications;
+#endif
 #endif
 };
 
 #ifndef WIN32
 /* Are we currently in WaitLatch? The signal handler would like to know. */
 static volatile sig_atomic_t waiting = false;
+#endif
+
+#ifdef WAIT_USE_WIN32_NOTIFY
+typedef DWORD (WSAAPI *ProcessSocketNotifications_t) (HANDLE completionPort,
+													  UINT32 registrationCount,
+													  SOCK_NOTIFY_REGISTRATION *registrationInfos,
+													  UINT32 timeoutMs,
+													  ULONG completionCount,
+													  OVERLAPPED_ENTRY *completionPortEntries,
+													  UINT32 *receivedEntryCount);
+
+/* NULL if the system doesn't have it; see use_socket_notifications() */
+static ProcessSocketNotifications_t process_socket_notifications = NULL;
+
+/*
+ * Completion port that receives the socket notifications of this process.  A
+ * socket can only ever be registered with one port, but it can be a member of
+ * more than one WaitEventSet, so all sets share this one.
+ */
+static HANDLE socket_port = NULL;
 #endif
 
 #ifdef WAIT_USE_SIGNALFD
@@ -201,6 +241,7 @@ static void WaitEventAdjustKqueue(WaitEventSet *set, WaitEvent *event, int old_e
 #elif defined(WAIT_USE_POLL)
 static void WaitEventAdjustPoll(WaitEventSet *set, WaitEvent *event);
 #elif defined(WAIT_USE_WIN32)
+static bool use_socket_notifications(void);
 static void WaitEventAdjustWin32(WaitEventSet *set, WaitEvent *event);
 #endif
 
@@ -386,6 +427,10 @@ CreateWaitEventSet(ResourceOwner resowner, int nevents)
 #elif defined(WAIT_USE_WIN32)
 	/* need space for the pgwin32_signal_event */
 	sz += MAXALIGN(sizeof(HANDLE) * (nevents + 1));
+#ifdef WAIT_USE_WIN32_NOTIFY
+	sz += MAXALIGN(sizeof(SOCK_NOTIFY_REGISTRATION) * nevents);
+	sz += MAXALIGN(sizeof(OVERLAPPED_ENTRY) * nevents);
+#endif
 #endif
 
 	if (resowner != NULL)
@@ -410,7 +455,13 @@ CreateWaitEventSet(ResourceOwner resowner, int nevents)
 	data += MAXALIGN(sizeof(struct pollfd) * nevents);
 #elif defined(WAIT_USE_WIN32)
 	set->handles = (HANDLE) data;
-	data += MAXALIGN(sizeof(HANDLE) * nevents);
+	data += MAXALIGN(sizeof(HANDLE) * (nevents + 1));
+#ifdef WAIT_USE_WIN32_NOTIFY
+	set->registrations = (SOCK_NOTIFY_REGISTRATION *) data;
+	data += MAXALIGN(sizeof(SOCK_NOTIFY_REGISTRATION) * nevents);
+	set->notifications = (OVERLAPPED_ENTRY *) data;
+	data += MAXALIGN(sizeof(OVERLAPPED_ENTRY) * nevents);
+#endif
 #endif
 
 	set->latch = NULL;
@@ -474,8 +525,9 @@ CreateWaitEventSet(ResourceOwner resowner, int nevents)
  * Note: preferably, this shouldn't have to free any resources that could be
  * inherited across an exec().  If it did, we'd likely leak those resources in
  * many scenarios.  For the epoll case, we ensure that by setting EPOLL_CLOEXEC
- * when the FD is created.  For the Windows case, we assume that the handles
- * involved are non-inheritable.
+ * when the FD is created.  For the WSAEventSelect() case, we assume that the
+ * handles involved are non-inheritable.  In the ProcessSocketNotifications()
+ * case the set doesn't own any kernel resources.
  */
 void
 FreeWaitEventSet(WaitEventSet *set)
@@ -493,23 +545,27 @@ FreeWaitEventSet(WaitEventSet *set)
 	close(set->kqueue_fd);
 	ReleaseExternalFD();
 #elif defined(WAIT_USE_WIN32)
-	for (WaitEvent *cur_event = set->events;
-		 cur_event < (set->events + set->nevents);
-		 cur_event++)
+	/* With ProcessSocketNotifications(), there are no handles of our own. */
+	if (!use_socket_notifications())
 	{
-		if (cur_event->events & WL_LATCH_SET)
+		for (WaitEvent *cur_event = set->events;
+			 cur_event < (set->events + set->nevents);
+			 cur_event++)
 		{
-			/* uses the latch's HANDLE */
-		}
-		else if (cur_event->events & WL_POSTMASTER_DEATH)
-		{
-			/* uses PostmasterHandle */
-		}
-		else
-		{
-			/* Clean up the event object we created for the socket */
-			WSAEventSelect(cur_event->fd, NULL, 0);
-			WSACloseEvent(set->handles[cur_event->pos + 1]);
+			if (cur_event->events & WL_LATCH_SET)
+			{
+				/* uses the latch's HANDLE */
+			}
+			else if (cur_event->events & WL_POSTMASTER_DEATH)
+			{
+				/* uses PostmasterHandle */
+			}
+			else
+			{
+				/* Clean up the event object we created for the socket */
+				WSAEventSelect(cur_event->fd, NULL, 0);
+				WSACloseEvent(set->handles[cur_event->pos + 1]);
+			}
 		}
 	}
 #endif
@@ -981,10 +1037,44 @@ WaitEventAdjustKqueue(WaitEventSet *set, WaitEvent *event, int old_events)
 #if defined(WAIT_USE_WIN32)
 StaticAssertDecl(WSA_INVALID_EVENT == NULL, "");
 
+/*
+ * Should we wait for sockets with ProcessSocketNotifications()?
+ *
+ * The function is looked up on first use, because GUC check hooks can ask
+ * WaitEventSetCanReportClosed() before anything here is initialized.  All
+ * processes of a server get the same answer.
+ */
+static bool
+use_socket_notifications(void)
+{
+#ifdef WAIT_USE_WIN32_NOTIFY
+	static bool looked_up = false;
+
+	if (!looked_up)
+	{
+		/* we link with ws2_32.dll, so it's loaded already */
+		HMODULE		ws2_32 = GetModuleHandle("ws2_32.dll");
+
+		if (ws2_32 != NULL)
+			process_socket_notifications = (ProcessSocketNotifications_t) (pg_funcptr_t)
+				GetProcAddress(ws2_32, "ProcessSocketNotifications");
+		looked_up = true;
+	}
+
+	return process_socket_notifications != NULL;
+#else
+	return false;
+#endif
+}
+
 static void
 WaitEventAdjustWin32(WaitEventSet *set, WaitEvent *event)
 {
 	HANDLE	   *handle = &set->handles[event->pos + 1];
+
+	/* With ProcessSocketNotifications(), each wait starts from scratch. */
+	if (use_socket_notifications())
+		return;
 
 	if (event->events == WL_LATCH_SET)
 	{
@@ -1596,6 +1686,287 @@ WaitEventSetWaitBlock(WaitEventSet *set, int cur_timeout,
 
 #elif defined(WAIT_USE_WIN32)
 
+#ifdef WAIT_USE_WIN32_NOTIFY
+
+/*
+ * Translate notifications to WaitEvents.  Returns the number of events stored
+ * in occurred_events, which must have space for count of them.
+ */
+static int
+WaitEventSetDecodeNotifications(WaitEventSet *set, UINT32 count,
+								WaitEvent *occurred_events)
+{
+	int			returned_events = 0;
+
+	for (UINT32 i = 0; i < count; i++)
+	{
+		SOCKET		sock = (SOCKET) set->notifications[i].lpCompletionKey;
+		uint32		flags = set->notifications[i].dwNumberOfBytesTransferred;
+		uint32		events = 0;
+
+		for (WaitEvent *cur_event = set->events;
+			 cur_event < (set->events + set->nevents);
+			 cur_event++)
+		{
+			if (!(cur_event->events & WL_SOCKET_MASK) || cur_event->fd != sock)
+				continue;
+
+			if (flags & SOCK_NOTIFY_EVENT_IN)
+				events |= WL_SOCKET_READABLE | WL_SOCKET_ACCEPT;
+			if (flags & SOCK_NOTIFY_EVENT_OUT)
+				events |= WL_SOCKET_WRITEABLE | WL_SOCKET_CONNECTED;
+			if (flags & SOCK_NOTIFY_EVENT_HANGUP)
+				events |= WL_SOCKET_READABLE | WL_SOCKET_CLOSED;
+
+			/* error, so signal all caller-requested socket flags */
+			if (flags & SOCK_NOTIFY_EVENT_ERR)
+				events |= WL_SOCKET_MASK;
+
+			events &= cur_event->events;
+			if (events != 0)
+			{
+				occurred_events->pos = cur_event->pos;
+				occurred_events->user_data = cur_event->user_data;
+				occurred_events->fd = cur_event->fd;
+				occurred_events->events = events;
+				occurred_events++;
+				returned_events++;
+			}
+			break;
+		}
+
+		/*
+		 * If the socket isn't in this set, an earlier wait on another set
+		 * asked for the notification.  Drop it: that set asks again whenever
+		 * it is waited on.
+		 */
+	}
+
+	return returned_events;
+}
+
+/*
+ * Wait using a completion port for sockets and WaitForMultipleObjects() for
+ * everything, including the port.
+ *
+ * Each call asks for a one-shot, level-triggered notification for every socket
+ * in the set, so nothing has to be remembered between calls: a condition that
+ * still holds is reported again, no matter who saw it before.  Asking again
+ * also replaces what an earlier call left behind, and the kernel withdraws
+ * queued notifications whose condition no longer holds.
+ */
+static int
+WaitEventSetWaitBlockNotify(WaitEventSet *set, int cur_timeout,
+							WaitEvent *occurred_events, int nevents)
+{
+	int			returned_events = 0;
+	UINT32		nregistrations = 0;
+	HANDLE		handles[4];
+	int			nhandles = 0;
+	int			latch_handle = -1;
+	int			postmaster_handle = -1;
+	int			port_handle = -1;
+	DWORD		rc;
+
+	/*
+	 * pgwin32_signal_event should be first to ensure that it will be reported
+	 * when multiple events are set.  We want to guarantee that pending signals
+	 * are serviced.
+	 */
+	handles[nhandles++] = pgwin32_signal_event;
+
+	for (WaitEvent *cur_event = set->events;
+		 cur_event < (set->events + set->nevents);
+		 cur_event++)
+	{
+		if (cur_event->events == WL_LATCH_SET)
+		{
+			/* the latch may be temporarily disabled */
+			if (set->latch)
+			{
+				latch_handle = nhandles;
+				handles[nhandles++] = set->latch->event;
+			}
+		}
+		else if (cur_event->events == WL_POSTMASTER_DEATH)
+		{
+			postmaster_handle = nhandles;
+			handles[nhandles++] = PostmasterHandle;
+		}
+		else
+		{
+			SOCK_NOTIFY_REGISTRATION *reg = &set->registrations[nregistrations++];
+
+			Assert(cur_event->fd != PGINVALID_SOCKET);
+
+			reg->socket = cur_event->fd;
+			/* can't be changed later, so it can't say anything about the set */
+			reg->completionKey = (PVOID) cur_event->fd;
+			reg->eventFilter = SOCK_NOTIFY_REGISTER_EVENT_NONE;
+			reg->operation = SOCK_NOTIFY_OP_ENABLE;
+			reg->triggerFlags = SOCK_NOTIFY_TRIGGER_ONESHOT |
+				SOCK_NOTIFY_TRIGGER_LEVEL;
+			reg->registrationResult = ERROR_SUCCESS;
+
+			/*
+			 * EOF is only reported as a hangup, not as input.  Don't ask for
+			 * hangups if we're only waiting to write: the other end may have
+			 * finished sending but still be reading, and we'd spin.  Errors
+			 * are always reported.
+			 */
+			if (cur_event->events & (WL_SOCKET_READABLE | WL_SOCKET_ACCEPT))
+				reg->eventFilter |= SOCK_NOTIFY_REGISTER_EVENT_IN;
+			if (cur_event->events & (WL_SOCKET_WRITEABLE | WL_SOCKET_CONNECTED))
+				reg->eventFilter |= SOCK_NOTIFY_REGISTER_EVENT_OUT;
+			if (cur_event->events & (WL_SOCKET_READABLE | WL_SOCKET_CLOSED))
+				reg->eventFilter |= SOCK_NOTIFY_REGISTER_EVENT_HANGUP;
+		}
+	}
+
+	if (nregistrations > 0)
+	{
+		UINT32		count = 0;
+
+		if (socket_port == NULL)
+		{
+			socket_port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+			if (socket_port == NULL)
+				elog(ERROR, "could not create completion port for sockets: error code %lu",
+					 GetLastError());
+		}
+
+		/* This also returns the sockets that are ready already. */
+		rc = process_socket_notifications(socket_port,
+										  nregistrations, set->registrations,
+										  0,
+										  Min(nevents, set->nevents),
+										  set->notifications, &count);
+		if (rc != ERROR_SUCCESS && rc != WAIT_TIMEOUT)
+			elog(ERROR, "could not request socket notifications: error code %lu",
+				 rc);
+		for (UINT32 i = 0; i < nregistrations; i++)
+		{
+			if (set->registrations[i].registrationResult != ERROR_SUCCESS)
+				elog(ERROR, "could not request notifications for socket: error code %lu",
+					 set->registrations[i].registrationResult);
+		}
+
+		if (rc == ERROR_SUCCESS)
+			returned_events = WaitEventSetDecodeNotifications(set, count,
+															  occurred_events);
+		if (returned_events > 0)
+			return returned_events;
+
+		port_handle = nhandles;
+		handles[nhandles++] = socket_port;
+	}
+
+	Assert(nhandles <= lengthof(handles));
+
+	/* Sleep. */
+	rc = WaitForMultipleObjects(nhandles, handles, FALSE, cur_timeout);
+
+	/* Check return code */
+	if (rc == WAIT_FAILED)
+		elog(ERROR, "WaitForMultipleObjects() failed: error code %lu",
+			 GetLastError());
+	else if (rc == WAIT_TIMEOUT)
+	{
+		/* timeout exceeded */
+		return -1;
+	}
+
+	if (rc == WAIT_OBJECT_0)
+	{
+		/* Service newly-arrived signals */
+		pgwin32_dispatch_queued_signals();
+		return 0;				/* retry */
+	}
+
+	/*
+	 * WaitForMultipleObjects() only tells us about the first signaled handle.
+	 * Check the ones after it too, as long as there is space for their events.
+	 */
+	for (int i = rc - WAIT_OBJECT_0;
+		 i < nhandles && returned_events < nevents;
+		 i++)
+	{
+		if (i != (int) (rc - WAIT_OBJECT_0) &&
+			WaitForSingleObject(handles[i], 0) != WAIT_OBJECT_0)
+			continue;
+
+		if (i == latch_handle)
+		{
+			if (!ResetEvent(handles[i]))
+				elog(ERROR, "ResetEvent failed: error code %lu", GetLastError());
+
+			if (set->latch->maybe_sleeping && set->latch->is_set)
+			{
+				occurred_events->pos = set->latch_pos;
+				occurred_events->user_data =
+					set->events[set->latch_pos].user_data;
+				occurred_events->fd = PGINVALID_SOCKET;
+				occurred_events->events = WL_LATCH_SET;
+				occurred_events++;
+				returned_events++;
+			}
+		}
+		else if (i == postmaster_handle)
+		{
+			/*
+			 * Postmaster apparently died.  Since the consequences of falsely
+			 * returning WL_POSTMASTER_DEATH could be pretty unpleasant, we
+			 * take the trouble to positively verify this with
+			 * PostmasterIsAlive(), even though there is no known reason to
+			 * think that the event could be falsely set on Windows.
+			 */
+			if (!PostmasterIsAliveInternal())
+			{
+				if (set->exit_on_postmaster_death)
+					proc_exit(1);
+
+				for (WaitEvent *cur_event = set->events;
+					 cur_event < (set->events + set->nevents);
+					 cur_event++)
+				{
+					if (cur_event->events != WL_POSTMASTER_DEATH)
+						continue;
+					occurred_events->pos = cur_event->pos;
+					occurred_events->user_data = cur_event->user_data;
+					occurred_events->fd = PGINVALID_SOCKET;
+					occurred_events->events = WL_POSTMASTER_DEATH;
+					occurred_events++;
+					returned_events++;
+					break;
+				}
+			}
+		}
+		else if (i == port_handle)
+		{
+			UINT32		count = 0;
+			DWORD		result;
+			int			n;
+
+			result = process_socket_notifications(socket_port, 0, NULL, 0,
+												  Min(nevents - returned_events,
+													  set->nevents),
+												  set->notifications, &count);
+			if (result == WAIT_TIMEOUT)
+				continue;		/* withdrawn in the meantime */
+			if (result != ERROR_SUCCESS)
+				elog(ERROR, "could not receive socket notifications: error code %lu",
+					 result);
+
+			n = WaitEventSetDecodeNotifications(set, count, occurred_events);
+			occurred_events += n;
+			returned_events += n;
+		}
+	}
+
+	return returned_events;
+}
+#endif							/* WAIT_USE_WIN32_NOTIFY */
+
 /*
  * Wait using Windows' WaitForMultipleObjects().  Each call only "consumes" one
  * event, so we keep calling until we've filled up our output buffer to match
@@ -1610,6 +1981,12 @@ WaitEventSetWaitBlock(WaitEventSet *set, int cur_timeout,
 	int			returned_events = 0;
 	DWORD		rc;
 	WaitEvent  *cur_event;
+
+#ifdef WAIT_USE_WIN32_NOTIFY
+	if (use_socket_notifications())
+		return WaitEventSetWaitBlockNotify(set, cur_timeout,
+										   occurred_events, nevents);
+#endif
 
 	/* Reset any wait events that need it */
 	for (cur_event = set->events;
@@ -1872,7 +2249,8 @@ WaitEventSetWaitBlock(WaitEventSet *set, int cur_timeout,
 #endif
 
 /*
- * Return whether the current build options can report WL_SOCKET_CLOSED.
+ * Return whether the current build options, and on Windows the running system,
+ * can report WL_SOCKET_CLOSED.
  */
 bool
 WaitEventSetCanReportClosed(void)
@@ -1881,6 +2259,8 @@ WaitEventSetCanReportClosed(void)
 	defined(WAIT_USE_EPOLL) || \
 	defined(WAIT_USE_KQUEUE)
 	return true;
+#elif defined(WAIT_USE_WIN32)
+	return use_socket_notifications();
 #else
 	return false;
 #endif
