@@ -1433,6 +1433,10 @@ typedef struct ArrayExpr
  * args list, colnames is defined to be one-for-one with physical fields
  * of the rowtype (although dropped columns shouldn't appear in the
  * RECORD case, so this fine point is currently moot).
+ *
+ * In raw parser output colnames is either NIL or has a NULL for each field
+ * whose name was not given.  Parse analysis invents the missing names, and
+ * sets row_format to COERCE_EXPLICIT_CALL if any of them was given in ROW().
  */
 typedef struct RowExpr
 {

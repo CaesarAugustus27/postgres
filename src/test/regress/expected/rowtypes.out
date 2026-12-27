@@ -1205,10 +1205,10 @@ explain (verbose, costs off)
 select r, r is null as isnull, r is not null as isnotnull
 from (values (1,row(1,2)), (1,row(null,null)), (1,null),
              (null,row(1,2)), (null,row(null,null)), (null,null) ) r(a,b);
-                                                                                                         QUERY PLAN                                                                                                          
------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                              QUERY PLAN                                                                                                               
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Values Scan on "*VALUES*"
-   Output: ROW("*VALUES*".column1, "*VALUES*".column2), (("*VALUES*".column1 IS NULL) AND ("*VALUES*".column2 IS NOT DISTINCT FROM NULL)), (("*VALUES*".column1 IS NOT NULL) AND ("*VALUES*".column2 IS DISTINCT FROM NULL))
+   Output: ROW("*VALUES*".column1 AS a, "*VALUES*".column2 AS b), (("*VALUES*".column1 IS NULL) AND ("*VALUES*".column2 IS NOT DISTINCT FROM NULL)), (("*VALUES*".column1 IS NOT NULL) AND ("*VALUES*".column2 IS DISTINCT FROM NULL))
 (2 rows)
 
 select r, r is null as isnull, r is not null as isnotnull
@@ -1580,3 +1580,218 @@ SELECT expanded_record_field_text(ROW(5, 'field')::expanded_comp, 1),
 (1 row)
 
 DROP TYPE expanded_comp;
+--
+-- Names for the fields of ROW()
+--
+SELECT row_to_json(ROW(1 AS id, 'widget' AS name, true));
+            row_to_json             
+------------------------------------
+ {"id":1,"name":"widget","f3":true}
+(1 row)
+
+SELECT (ROW(1 AS id, 'widget'::text AS name)).name;
+  name  
+--------
+ widget
+(1 row)
+
+WITH i (r) AS (SELECT ROW(q1 AS small, q2 AS big) FROM int8_tbl)
+SELECT (r).big, (r).small FROM i;
+        big        |      small       
+-------------------+------------------
+               456 |              123
+  4567890123456789 |              123
+               123 | 4567890123456789
+  4567890123456789 | 4567890123456789
+ -4567890123456789 | 4567890123456789
+(5 rows)
+
+-- "*" can stand between named fields, but has no name of its own
+SELECT row_to_json(ROW(0 AS first, i.*, q1 AS again, q2)) FROM int8_tbl i LIMIT 1;
+                    row_to_json                     
+----------------------------------------------------
+ {"first":0,"f2":123,"f3":456,"again":123,"f5":456}
+(1 row)
+
+SELECT ROW(i.* AS x) FROM int8_tbl i;  -- fail
+ERROR:  row expansion via "*" cannot be given a name
+LINE 1: SELECT ROW(i.* AS x) FROM int8_tbl i;
+                   ^
+SELECT ROW((i).* AS x) FROM int8_tbl i;  -- fail
+ERROR:  row expansion via "*" cannot be given a name
+SELECT ROW(*) FROM int8_tbl;  -- fail
+ERROR:  syntax error at or near "*"
+LINE 1: SELECT ROW(*) FROM int8_tbl;
+                   ^
+SELECT ROW(1 id);  -- fail
+ERROR:  syntax error at or near "id"
+LINE 1: SELECT ROW(1 id);
+                     ^
+SELECT (1 AS id, 2);  -- fail
+ERROR:  syntax error at or near "AS"
+LINE 1: SELECT (1 AS id, 2);
+                  ^
+-- names given to fields of a named type have to be right, the others go by position
+CREATE TYPE named_fields AS (a int, b int);
+SELECT ROW(1 AS a, 2 AS b)::named_fields, ROW(1, 2 AS b)::named_fields;
+  row  |  row  
+-------+-------
+ (1,2) | (1,2)
+(1 row)
+
+SELECT ROW(1 AS b, 2 AS a)::named_fields;  -- fail
+ERROR:  cannot cast type record to named_fields
+LINE 1: SELECT ROW(1 AS b, 2 AS a)::named_fields;
+                                  ^
+DETAIL:  Field 1 is named "b", but column 1 of the type is "a".
+SELECT ROW(1, 2 AS a)::named_fields;  -- fail
+ERROR:  cannot cast type record to named_fields
+LINE 1: SELECT ROW(1, 2 AS a)::named_fields;
+                             ^
+DETAIL:  Field 2 is named "a", but column 2 of the type is "b".
+CREATE TEMP TABLE named_target (a int DEFAULT 5, b int, n named_fields);
+INSERT INTO named_target VALUES (1, 2, ROW(1 AS a, 2 AS b));
+INSERT INTO named_target VALUES (1, 2, ROW(1 AS b, 2 AS a));  -- fail
+ERROR:  cannot cast type record to named_fields
+LINE 1: INSERT INTO named_target VALUES (1, 2, ROW(1 AS b, 2 AS a));
+                                                   ^
+DETAIL:  Field 1 is named "b", but column 1 of the type is "a".
+UPDATE named_target SET (a, b) = ROW(DEFAULT, 3) RETURNING *;
+ a | b |   n   
+---+---+-------
+ 5 | 3 | (1,2)
+(1 row)
+
+UPDATE named_target SET (a, b) = ROW(DEFAULT AS a, 3 AS b);  -- fail
+ERROR:  fields of ROW() cannot be named in a multiple-column UPDATE item
+LINE 1: UPDATE named_target SET (a, b) = ROW(DEFAULT AS a, 3 AS b);
+                                         ^
+-- the names of a JOIN USING alias were not written for the cast, so they don't have to be right,
+-- not even after printing and reparsing them
+CREATE TYPE named_other AS (x int);
+SELECT j::named_other FROM (VALUES (1)) t(a) JOIN (VALUES (1)) x(a) USING (a) AS j;
+  j  
+-----
+ (1)
+(1 row)
+
+CREATE FUNCTION named_result() RETURNS named_other LANGUAGE sql
+BEGIN ATOMIC
+  SELECT j FROM (VALUES (1)) t(a) JOIN (VALUES (1)) x(a) USING (a) AS j;
+END;
+SELECT pg_get_functiondef('named_result'::regproc);
+                pg_get_functiondef                
+--------------------------------------------------
+ CREATE OR REPLACE FUNCTION public.named_result()+
+  RETURNS named_other                            +
+  LANGUAGE sql                                   +
+ BEGIN ATOMIC                                    +
+  SELECT ROW(t.a AS a) AS j                      +
+     FROM (( VALUES (1)) t(a)                    +
+       JOIN ( VALUES (1)) x(a) USING (a) AS j);  +
+ END                                             +
+ 
+(1 row)
+
+DO $$ BEGIN EXECUTE pg_get_functiondef('named_result'::regproc); END $$;
+SELECT * FROM named_result();
+ x 
+---
+ 1
+(1 row)
+
+-- comparisons ignore names
+SELECT ROW(1 AS a, 2 AS b) = ROW(1 AS b, 2 AS a) AS eq,
+       ROW(1 AS a, 2 AS b) < ROW(1 AS b, 3 AS a) AS lt,
+       ROW(1 AS a, 2 AS b) IN (SELECT 1, 2) AS subquery,
+       ROW(date '2000-01-01' AS a, date '2000-01-03' AS b) OVERLAPS
+       ROW(date '2000-01-02' AS a, interval '1 day' AS b) AS overlaps;
+ eq | lt | subquery | overlaps 
+----+----+----------+----------
+ t  | t  | t        | t
+(1 row)
+
+-- a view has to keep them, but only those that would not be invented again
+CREATE TEMP VIEW named_view AS
+  SELECT row_to_json(ROW(q1 AS "select", q2 AS "Odd name", 3 AS f3, 4 AS f1, 5, i AS i, ROW(1 AS deep))) AS j
+  FROM int8_tbl i WHERE q2 = 456;
+-- a whole-row reference to a JOIN USING alias is printed as a ROW(), too
+CREATE TEMP VIEW named_using AS
+  SELECT (j).a, row_to_json(j) AS doc, count(*)
+  FROM (VALUES (1)) t(a) JOIN (VALUES (1)) x(a) USING (a) AS j GROUP BY j;
+CREATE TEMP VIEW named_using2 AS
+  SELECT (k).a, row_to_json(k) AS doc
+  FROM (VALUES (1)) t(a) JOIN (VALUES (1)) x(a) USING (a),
+       (VALUES (2)) s(a) FULL JOIN (VALUES (2)) y(a) USING (a) AS k;
+CREATE TEMP VIEW named_using3 AS
+  SELECT (z.r).a
+  FROM (SELECT k AS r
+        FROM (VALUES (1)) t(a) JOIN (VALUES (1)) x(a) USING (a),
+             (VALUES (2)) s(a) FULL JOIN (VALUES (2)) y(a) USING (a) AS k) z;
+SELECT v, pg_get_viewdef(v::regclass, true)
+  FROM unnest(ARRAY['named_view', 'named_using', 'named_using2', 'named_using3']) v;
+      v       |                                                   pg_get_viewdef                                                   
+--------------+--------------------------------------------------------------------------------------------------------------------
+ named_view   |  SELECT row_to_json(ROW(q1 AS "select", q2 AS "Odd name", 3, 4 AS f1, 5, i.*::int8_tbl AS i, ROW(1 AS deep))) AS j+
+              |    FROM int8_tbl i                                                                                                +
+              |   WHERE q2 = 456;
+ named_using  |  SELECT (ROW(t.a AS a)).a AS a,                                                                                   +
+              |     row_to_json(ROW(t.a AS a)) AS doc,                                                                            +
+              |     count(*) AS count                                                                                             +
+              |    FROM ( VALUES (1)) t(a)                                                                                        +
+              |      JOIN ( VALUES (1)) x(a) USING (a) AS j                                                                       +
+              |   GROUP BY (ROW(t.a AS a));
+ named_using2 |  SELECT (ROW(a_1 AS a)).a AS a,                                                                                   +
+              |     row_to_json(ROW(a_1 AS a)) AS doc                                                                             +
+              |    FROM ( VALUES (1)) t(a)                                                                                        +
+              |      JOIN ( VALUES (1)) x(a) USING (a),                                                                           +
+              |     ( VALUES (2)) s(a_1)                                                                                          +
+              |      FULL JOIN ( VALUES (2)) y(a_1) USING (a_1) AS k;
+ named_using3 |  SELECT (r).a AS a                                                                                                +
+              |    FROM ( SELECT ROW(a_1 AS a) AS r                                                                               +
+              |            FROM ( VALUES (1)) t(a)                                                                                +
+              |              JOIN ( VALUES (1)) x(a) USING (a),                                                                   +
+              |             ( VALUES (2)) s(a_1)                                                                                  +
+              |              FULL JOIN ( VALUES (2)) y(a_1) USING (a_1) AS k) z;
+(4 rows)
+
+DO $$
+DECLARE v text;
+BEGIN
+  FOREACH v IN ARRAY ARRAY['named_view', 'named_using', 'named_using2', 'named_using3'] LOOP
+    EXECUTE format('CREATE TEMP VIEW %I AS %s', v || '_copy', pg_get_viewdef(v::regclass));
+  END LOOP;
+END $$;
+SELECT * FROM named_view UNION ALL SELECT * FROM named_view_copy;
+                                             j                                              
+--------------------------------------------------------------------------------------------
+ {"select":123,"Odd name":456,"f3":3,"f1":4,"f5":5,"i":{"q1":123,"q2":456},"f7":{"deep":1}}
+ {"select":123,"Odd name":456,"f3":3,"f1":4,"f5":5,"i":{"q1":123,"q2":456},"f7":{"deep":1}}
+(2 rows)
+
+SELECT * FROM named_using UNION ALL SELECT * FROM named_using_copy;
+ a |   doc   | count 
+---+---------+-------
+ 1 | {"a":1} |     1
+ 1 | {"a":1} |     1
+(2 rows)
+
+SELECT * FROM named_using2 UNION ALL SELECT * FROM named_using2_copy;
+ a |   doc   
+---+---------
+ 2 | {"a":2}
+ 2 | {"a":2}
+(2 rows)
+
+SELECT * FROM named_using3 UNION ALL SELECT * FROM named_using3_copy;
+ a 
+---
+ 2
+ 2
+(2 rows)
+
+DROP VIEW named_view, named_view_copy, named_using, named_using_copy,
+  named_using2, named_using2_copy, named_using3, named_using3_copy;
+DROP TABLE named_target;
+DROP FUNCTION named_result();
+DROP TYPE named_fields, named_other;

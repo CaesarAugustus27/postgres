@@ -714,3 +714,87 @@ SELECT expanded_record_field_text(ROW(5, 'field')::expanded_comp, 1),
        expanded_record_field_text(ROW(5, 'field')::expanded_comp, 2);
 
 DROP TYPE expanded_comp;
+
+--
+-- Names for the fields of ROW()
+--
+
+SELECT row_to_json(ROW(1 AS id, 'widget' AS name, true));
+SELECT (ROW(1 AS id, 'widget'::text AS name)).name;
+WITH i (r) AS (SELECT ROW(q1 AS small, q2 AS big) FROM int8_tbl)
+SELECT (r).big, (r).small FROM i;
+
+-- "*" can stand between named fields, but has no name of its own
+SELECT row_to_json(ROW(0 AS first, i.*, q1 AS again, q2)) FROM int8_tbl i LIMIT 1;
+SELECT ROW(i.* AS x) FROM int8_tbl i;  -- fail
+SELECT ROW((i).* AS x) FROM int8_tbl i;  -- fail
+SELECT ROW(*) FROM int8_tbl;  -- fail
+SELECT ROW(1 id);  -- fail
+SELECT (1 AS id, 2);  -- fail
+
+-- names given to fields of a named type have to be right, the others go by position
+CREATE TYPE named_fields AS (a int, b int);
+SELECT ROW(1 AS a, 2 AS b)::named_fields, ROW(1, 2 AS b)::named_fields;
+SELECT ROW(1 AS b, 2 AS a)::named_fields;  -- fail
+SELECT ROW(1, 2 AS a)::named_fields;  -- fail
+CREATE TEMP TABLE named_target (a int DEFAULT 5, b int, n named_fields);
+INSERT INTO named_target VALUES (1, 2, ROW(1 AS a, 2 AS b));
+INSERT INTO named_target VALUES (1, 2, ROW(1 AS b, 2 AS a));  -- fail
+UPDATE named_target SET (a, b) = ROW(DEFAULT, 3) RETURNING *;
+UPDATE named_target SET (a, b) = ROW(DEFAULT AS a, 3 AS b);  -- fail
+
+-- the names of a JOIN USING alias were not written for the cast, so they don't have to be right,
+-- not even after printing and reparsing them
+CREATE TYPE named_other AS (x int);
+SELECT j::named_other FROM (VALUES (1)) t(a) JOIN (VALUES (1)) x(a) USING (a) AS j;
+CREATE FUNCTION named_result() RETURNS named_other LANGUAGE sql
+BEGIN ATOMIC
+  SELECT j FROM (VALUES (1)) t(a) JOIN (VALUES (1)) x(a) USING (a) AS j;
+END;
+SELECT pg_get_functiondef('named_result'::regproc);
+DO $$ BEGIN EXECUTE pg_get_functiondef('named_result'::regproc); END $$;
+SELECT * FROM named_result();
+
+-- comparisons ignore names
+SELECT ROW(1 AS a, 2 AS b) = ROW(1 AS b, 2 AS a) AS eq,
+       ROW(1 AS a, 2 AS b) < ROW(1 AS b, 3 AS a) AS lt,
+       ROW(1 AS a, 2 AS b) IN (SELECT 1, 2) AS subquery,
+       ROW(date '2000-01-01' AS a, date '2000-01-03' AS b) OVERLAPS
+       ROW(date '2000-01-02' AS a, interval '1 day' AS b) AS overlaps;
+
+-- a view has to keep them, but only those that would not be invented again
+CREATE TEMP VIEW named_view AS
+  SELECT row_to_json(ROW(q1 AS "select", q2 AS "Odd name", 3 AS f3, 4 AS f1, 5, i AS i, ROW(1 AS deep))) AS j
+  FROM int8_tbl i WHERE q2 = 456;
+-- a whole-row reference to a JOIN USING alias is printed as a ROW(), too
+CREATE TEMP VIEW named_using AS
+  SELECT (j).a, row_to_json(j) AS doc, count(*)
+  FROM (VALUES (1)) t(a) JOIN (VALUES (1)) x(a) USING (a) AS j GROUP BY j;
+CREATE TEMP VIEW named_using2 AS
+  SELECT (k).a, row_to_json(k) AS doc
+  FROM (VALUES (1)) t(a) JOIN (VALUES (1)) x(a) USING (a),
+       (VALUES (2)) s(a) FULL JOIN (VALUES (2)) y(a) USING (a) AS k;
+CREATE TEMP VIEW named_using3 AS
+  SELECT (z.r).a
+  FROM (SELECT k AS r
+        FROM (VALUES (1)) t(a) JOIN (VALUES (1)) x(a) USING (a),
+             (VALUES (2)) s(a) FULL JOIN (VALUES (2)) y(a) USING (a) AS k) z;
+SELECT v, pg_get_viewdef(v::regclass, true)
+  FROM unnest(ARRAY['named_view', 'named_using', 'named_using2', 'named_using3']) v;
+DO $$
+DECLARE v text;
+BEGIN
+  FOREACH v IN ARRAY ARRAY['named_view', 'named_using', 'named_using2', 'named_using3'] LOOP
+    EXECUTE format('CREATE TEMP VIEW %I AS %s', v || '_copy', pg_get_viewdef(v::regclass));
+  END LOOP;
+END $$;
+SELECT * FROM named_view UNION ALL SELECT * FROM named_view_copy;
+SELECT * FROM named_using UNION ALL SELECT * FROM named_using_copy;
+SELECT * FROM named_using2 UNION ALL SELECT * FROM named_using2_copy;
+SELECT * FROM named_using3 UNION ALL SELECT * FROM named_using3_copy;
+
+DROP VIEW named_view, named_view_copy, named_using, named_using_copy,
+  named_using2, named_using2_copy, named_using3, named_using3_copy;
+DROP TABLE named_target;
+DROP FUNCTION named_result();
+DROP TYPE named_fields, named_other;

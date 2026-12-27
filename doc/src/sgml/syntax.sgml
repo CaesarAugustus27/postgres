@@ -2430,6 +2430,34 @@ SELECT ROW(t.f1, t.f2, 42) FROM t;
    </note>
 
    <para>
+    A field can be given a name with <literal>AS</literal>, if the key word
+    <literal>ROW</literal> is written.  A field without a name, which includes
+    every field that comes from <literal>.*</literal>, is
+    called <literal>f<replaceable>N</replaceable></literal>, where
+    <replaceable>N</replaceable> is its position in the row.  For example:
+<programlisting>
+SELECT row_to_json(ROW(1 AS id, 'widget' AS name, true));
+             row_to_json
+-------------------------------------
+ {"id":1,"name":"widget","f3":true}
+(1 row)
+</programlisting>
+   </para>
+
+   <para>
+    When a <literal>ROW</literal> expression is cast to a named composite
+    type, or is used as a function argument or a value
+    in <command>INSERT</command> where such a type is expected, its fields are
+    still matched by position, but a name that was given has to be the name of
+    the column at that position.  In <literal>UPDATE ... SET
+    (<replaceable>column_name</replaceable>, ...) = ROW(...)</literal>, fields
+    cannot be given names.  Comparisons ignore the names, and so does
+    everything that takes the columns of a query by position, such as
+    returning a row from an SQL function or assigning it to a variable
+    in <application>PL/pgSQL</application>.
+   </para>
+
+   <para>
     By default, the value created by a <literal>ROW</literal> expression is of
     an anonymous record type.  If necessary, it can be cast to a named
     composite type &mdash; either the row type of a table, or a composite type

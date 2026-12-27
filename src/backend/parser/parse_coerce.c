@@ -1028,6 +1028,7 @@ coerce_record_to_complex(ParseState *pstate, Node *node,
 	int32		baseTypeMod = -1;
 	TupleDesc	tupdesc;
 	List	   *args = NIL;
+	List	   *names = NIL;
 	List	   *newargs;
 	int			i;
 	int			ucolno;
@@ -1040,6 +1041,16 @@ coerce_record_to_complex(ParseState *pstate, Node *node,
 		 * containing any dropped columns.
 		 */
 		args = ((RowExpr *) node)->args;
+
+		/*
+		 * Fields are matched by position, but don't let names that say
+		 * otherwise go unnoticed.  The result of a SQL function, for which
+		 * there is no pstate, is exempt like the names in its target list: a
+		 * reference to a JOIN USING alias there can use any names, and it is
+		 * printed as a ROW() that has them.
+		 */
+		if (pstate && ((RowExpr *) node)->row_format == COERCE_EXPLICIT_CALL)
+			names = ((RowExpr *) node)->colnames;
 	}
 	else if (node && IsA(node, Var) &&
 			 ((Var *) node)->varattno == InvalidAttrNumber)
@@ -1109,6 +1120,23 @@ coerce_record_to_complex(ParseState *pstate, Node *node,
 					 parser_coercion_errposition(pstate, location, node)));
 		expr = (Node *) lfirst(arg);
 		exprtype = exprType(expr);
+
+		if (names != NIL)
+		{
+			char	   *name = strVal(list_nth(names, ucolno - 1));
+
+			/* an invented name counts as none */
+			if (strcmp(name, NameStr(attr->attname)) != 0 &&
+				strcmp(name, psprintf("f%d", ucolno)) != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_CANNOT_COERCE),
+						 errmsg("cannot cast type %s to %s",
+								format_type_be(RECORDOID),
+								format_type_be(targetTypeId)),
+						 errdetail("Field %d is named \"%s\", but column %d of the type is \"%s\".",
+								   ucolno, name, ucolno, NameStr(attr->attname)),
+						 parser_coercion_errposition(pstate, location, expr)));
+		}
 
 		cexpr = coerce_to_target_type(pstate,
 									  expr, exprtype,

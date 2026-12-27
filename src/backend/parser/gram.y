@@ -15992,9 +15992,17 @@ c_expr:		columnref								{ $$ = $1; }
 				{
 					RowExpr	   *r = makeNode(RowExpr);
 
-					r->args = $1;
+					/* missing names are filled in during analysis */
+					foreach_node(ResTarget, field, $1)
+					{
+						String	   *name = NULL;
+
+						if (field->name)
+							name = makeString(field->name);
+						r->args = lappend(r->args, field->val);
+						r->colnames = lappend(r->colnames, name);
+					}
 					r->row_typeid = InvalidOid;	/* not analyzed yet */
-					r->colnames = NIL;	/* to be filled in during analysis */
 					r->row_format = COERCE_EXPLICIT_CALL; /* abuse */
 					r->location = @1;
 					$$ = (Node *) r;
@@ -17012,13 +17020,22 @@ opt_window_exclusion_clause:
  * SQL99 allows an optional ROW keyword, so we can now do single-element rows
  * without conflicting with the parenthesized a_expr production.  Without the
  * ROW keyword, there must be more than one a_expr inside the parens.
+ *
+ * Only "explicit_row" has a use for field names, and it alone returns a list
+ * of ResTargets.  "row" has to accept them as well, because the two cannot be
+ * told apart before the closing parenthesis, but it drops them.
  */
-row:		ROW '(' expr_list ')'					{ $$ = $3; }
+row:		ROW '(' labeled_expr_list ')'
+				{
+					$$ = NIL;
+					foreach_node(ResTarget, field, $3)
+						$$ = lappend($$, field->val);
+				}
 			| ROW '(' ')'							{ $$ = NIL; }
 			| '(' expr_list ',' a_expr ')'			{ $$ = lappend($2, $4); }
 		;
 
-explicit_row:	ROW '(' expr_list ')'				{ $$ = $3; }
+explicit_row:	ROW '(' labeled_expr_list ')'		{ $$ = $3; }
 			| ROW '(' ')'							{ $$ = NIL; }
 		;
 

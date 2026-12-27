@@ -10022,6 +10022,15 @@ get_rule_expr(Node *node, deparse_context *context,
 						get_rule_expr_toplevel(e, context, true);
 						sep = ", ";
 					}
+
+					/* Print a field name unless the parser would invent it */
+					if (tupdesc == NULL)
+					{
+						char	   *name = strVal(list_nth(rowexpr->colnames, i));
+
+						if (strcmp(name, psprintf("f%d", i + 1)) != 0)
+							appendStringInfo(buf, " AS %s", quote_identifier(name));
+					}
 					i++;
 				}
 				if (tupdesc != NULL)

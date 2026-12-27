@@ -1553,6 +1553,16 @@ transformMultiAssignRef(ParseState *pstate, MultiAssignRef *maref)
 		}
 		else if (IsA(maref->source, RowExpr))
 		{
+			/* The values are assigned by position, so don't let names mislead */
+			foreach_ptr(String, name, ((RowExpr *) maref->source)->colnames)
+			{
+				if (name != NULL)
+					ereport(ERROR,
+							(errcode(ERRCODE_SYNTAX_ERROR),
+							 errmsg("fields of ROW() cannot be named in a multiple-column UPDATE item"),
+							 parser_errposition(pstate, exprLocation(maref->source))));
+			}
+
 			/* Transform the RowExpr, allowing SetToDefault items */
 			rexpr = (RowExpr *) transformRowExpr(pstate,
 												 (RowExpr *) maref->source,
@@ -2192,14 +2202,48 @@ static Node *
 transformRowExpr(ParseState *pstate, RowExpr *r, bool allowDefault)
 {
 	RowExpr    *newr;
-	char		fname[16];
-	int			fnum;
+	ListCell   *lc;
 
 	newr = makeNode(RowExpr);
+	newr->row_format = COERCE_IMPLICIT_CAST;
 
-	/* Transform the field expressions */
-	newr->args = transformExpressionList(pstate, r->args,
+	/*
+	 * Transform the field expressions.  "something.*" gives several fields,
+	 * so go through them one by one to keep each name with its field.  Fields
+	 * without a name get an invented one.
+	 */
+	foreach(lc, r->args)
+	{
+		Node	   *arg = (Node *) lfirst(lc);
+		String	   *name = NULL;
+		List	   *fields;
+
+		if (r->colnames != NIL)
+			name = list_nth_node(String, r->colnames, foreach_current_index(lc));
+
+		if (name != NULL &&
+			((IsA(arg, ColumnRef) &&
+			  IsA(llast(((ColumnRef *) arg)->fields), A_Star)) ||
+			 (IsA(arg, A_Indirection) &&
+			  IsA(llast(((A_Indirection *) arg)->indirection), A_Star))))
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR),
+					 errmsg("row expansion via \"*\" cannot be given a name"),
+					 parser_errposition(pstate, exprLocation(arg))));
+
+		if (name != NULL)
+			newr->row_format = COERCE_EXPLICIT_CALL;	/* abuse */
+
+		fields = transformExpressionList(pstate, list_make1(arg),
 										 pstate->p_expr_kind, allowDefault);
+		foreach_ptr(Node, field, fields)
+		{
+			newr->args = lappend(newr->args, field);
+			newr->colnames = lappend(newr->colnames,
+									 name ? name :
+									 makeString(psprintf("f%d", list_length(newr->args))));
+		}
+	}
 
 	/* Disallow more columns than will fit in a tuple */
 	if (list_length(newr->args) > MaxTupleAttributeNumber)
@@ -2211,16 +2255,6 @@ transformRowExpr(ParseState *pstate, RowExpr *r, bool allowDefault)
 
 	/* Barring later casting, we consider the type RECORD */
 	newr->row_typeid = RECORDOID;
-	newr->row_format = COERCE_IMPLICIT_CAST;
-
-	/* ROW() has anonymous columns, so invent some field names */
-	newr->colnames = NIL;
-	for (fnum = 1; fnum <= list_length(newr->args); fnum++)
-	{
-		snprintf(fname, sizeof(fname), "f%d", fnum);
-		newr->colnames = lappend(newr->colnames, makeString(pstrdup(fname)));
-	}
-
 	newr->location = r->location;
 
 	return (Node *) newr;

@@ -4644,8 +4644,8 @@ select 1 from (unnest(array[1, (select sum(f1) from int4_tbl)]) as u(b)
                right join (values (1)) as v(b) using (b)
                full join int8_tbl i8 on true) as j,
   length(j::text) f;
-                                      QUERY PLAN                                       
----------------------------------------------------------------------------------------
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
  Nested Loop
    Output: 1
    InitPlan expr_1
@@ -4668,7 +4668,7 @@ select 1 from (unnest(array[1, (select sum(f1) from int4_tbl)]) as u(b)
                      Output: i8.q1, i8.q2
    ->  Function Scan on pg_catalog.length f
          Output: f.f
-         Function Call: length((ROW(('1'::bigint), i8.q1, i8.q2))::text)
+         Function Call: length((ROW(('1'::bigint) AS b, i8.q1 AS q1, i8.q2 AS q2))::text)
 (23 rows)
 
 select 1 from (unnest(array[1, (select sum(f1) from int4_tbl)]) as u(b)
@@ -4689,15 +4689,15 @@ explain (verbose, costs off)
 select (j is null) from int4_tbl i4
   left join (int8_tbl i8 join lateral (select i4.f1 from (values (3)) v) ss(x) on true) as j
   on false;
-                   QUERY PLAN                   
-------------------------------------------------
+                           QUERY PLAN                            
+-----------------------------------------------------------------
  Nested Loop Left Join
-   Output: ((ROW(i8.q1, i8.q2, i4.f1)) IS NULL)
+   Output: ((ROW(i8.q1 AS q1, i8.q2 AS q2, i4.f1 AS x)) IS NULL)
    Join Filter: false
    ->  Seq Scan on public.int4_tbl i4
          Output: i4.f1
    ->  Result
-         Output: ROW(i8.q1, i8.q2, i4.f1)
+         Output: ROW(i8.q1 AS q1, i8.q2 AS q2, i4.f1 AS x)
          Replaces: Scan on i8
          One-Time Filter: false
 (9 rows)
@@ -4722,20 +4722,20 @@ select j from int4_tbl i4
   int4_tbl i4b
 where i4.f1 = 0
 order by 1;
-                          QUERY PLAN                           
----------------------------------------------------------------
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
  Sort
-   Output: (ROW(i4.f1, i8.q1, i8.q2))
-   Sort Key: (ROW(i4.f1, i8.q1, i8.q2))
+   Output: (ROW(i4.f1 AS a, i8.q1 AS q1, i8.q2 AS q2))
+   Sort Key: (ROW(i4.f1 AS a, i8.q1 AS q1, i8.q2 AS q2))
    ->  Nested Loop
-         Output: (ROW(i4.f1, i8.q1, i8.q2))
+         Output: (ROW(i4.f1 AS a, i8.q1 AS q1, i8.q2 AS q2))
          ->  Nested Loop Left Join
-               Output: (ROW(i4.f1, i8.q1, i8.q2))
+               Output: (ROW(i4.f1 AS a, i8.q1 AS q1, i8.q2 AS q2))
                ->  Seq Scan on public.int4_tbl i4
                      Output: i4.f1
                      Filter: (i4.f1 = 0)
                ->  Seq Scan on public.int8_tbl i8
-                     Output: ROW(i4.f1, i8.q1, i8.q2)
+                     Output: ROW(i4.f1 AS a, i8.q1 AS q1, i8.q2 AS q2)
                      Filter: ((i8.q1 = 123) AND (i8.q2 = 456))
          ->  Seq Scan on public.int4_tbl i4b
                Output: i4b.f1
@@ -4763,8 +4763,8 @@ from int4_tbl i4
   left join (lateral (select i4.f1) ss(x) cross join (select 1) s2(y)) j
   on (i4.f1 = 0)
 order by 1;
-                   QUERY PLAN                    
--------------------------------------------------
+                        QUERY PLAN                         
+-----------------------------------------------------------
  Sort
    Output: i4.f1, ((SubPlan expr_1))
    Sort Key: i4.f1
@@ -4774,10 +4774,10 @@ order by 1;
          ->  Seq Scan on public.int4_tbl i4
                Output: i4.f1
          ->  Result
-               Output: ROW(i4.f1, 1)
+               Output: ROW(i4.f1 AS x, 1 AS y)
          SubPlan expr_1
            ->  Result
-                 Output: ((ROW(i4.f1, 1)))::text
+                 Output: ((ROW(i4.f1 AS x, 1 AS y)))::text
 (13 rows)
 
 select i4.f1, (select j::text)
@@ -11149,15 +11149,15 @@ select ss.j from
                          QUERY PLAN                          
 -------------------------------------------------------------
  Nested Loop
-   Output: ((ROW(b.f1, c.f1)))
+   Output: ((ROW(b.f1, c.f1 AS f1)))
    ->  Nested Loop Left Join
-         Output: (ROW(b.f1, c.f1))
+         Output: (ROW(b.f1, c.f1 AS f1))
          ->  Seq Scan on public.int4_tbl a
                Output: a.f1
          ->  Materialize
-               Output: (ROW(b.f1, c.f1))
+               Output: (ROW(b.f1, c.f1 AS f1))
                ->  Nested Loop
-                     Output: ROW(b.f1, c.f1)
+                     Output: ROW(b.f1, c.f1 AS f1)
                      ->  Seq Scan on public.int4_tbl b
                            Output: b.f1
                      ->  Materialize
@@ -11166,7 +11166,7 @@ select ss.j from
                                  Output: c.f1
    ->  Append
          ->  Result
-               Output: (ROW(b.f1, c.f1))
+               Output: (ROW(b.f1, c.f1 AS f1))
          ->  Result
                Output: NULL::record
 (21 rows)
@@ -11178,15 +11178,15 @@ select ss.j from
                          QUERY PLAN                          
 -------------------------------------------------------------
  Nested Loop
-   Output: ((ROW(b.f1, c.f1)))
+   Output: ((ROW(b.f1, c.f1 AS f1)))
    ->  Nested Loop Left Join
-         Output: (ROW(b.f1, c.f1))
+         Output: (ROW(b.f1, c.f1 AS f1))
          ->  Seq Scan on public.int4_tbl a
                Output: a.f1
          ->  Materialize
-               Output: (ROW(b.f1, c.f1))
+               Output: (ROW(b.f1, c.f1 AS f1))
                ->  Nested Loop
-                     Output: ROW(b.f1, c.f1)
+                     Output: ROW(b.f1, c.f1 AS f1)
                      ->  Seq Scan on public.int4_tbl b
                            Output: b.f1
                      ->  Materialize
@@ -11195,7 +11195,7 @@ select ss.j from
                                  Output: c.f1
    ->  Append
          ->  Result
-               Output: (ROW(b.f1, c.f1))
+               Output: (ROW(b.f1, c.f1 AS f1))
          ->  Result
                Output: NULL::record
 (21 rows)
@@ -11273,15 +11273,15 @@ select ss.j from
                          QUERY PLAN                          
 -------------------------------------------------------------
  Nested Loop
-   Output: ((ROW(b.f1, c.f1)))
+   Output: ((ROW(b.f1, c.f1 AS f1)))
    ->  Nested Loop Left Join
-         Output: (ROW(b.f1, c.f1))
+         Output: (ROW(b.f1, c.f1 AS f1))
          ->  Seq Scan on public.int4_tbl a
                Output: a.f1
          ->  Materialize
-               Output: (ROW(b.f1, c.f1))
+               Output: (ROW(b.f1, c.f1 AS f1))
                ->  Nested Loop
-                     Output: ROW(b.f1, c.f1)
+                     Output: ROW(b.f1, c.f1 AS f1)
                      ->  Seq Scan on public.int4_tbl b
                            Output: b.f1
                      ->  Materialize
@@ -11290,7 +11290,7 @@ select ss.j from
                                  Output: c.f1
    ->  Append
          ->  Result
-               Output: (ROW(b.f1, c.f1))
+               Output: (ROW(b.f1, c.f1 AS f1))
          ->  Result
                Output: NULL::record
 (21 rows)
@@ -11302,15 +11302,15 @@ select ss.j from
                          QUERY PLAN                          
 -------------------------------------------------------------
  Nested Loop
-   Output: ((ROW(b.f1, c.f1)))
+   Output: ((ROW(b.f1, c.f1 AS f1)))
    ->  Nested Loop Left Join
-         Output: (ROW(b.f1, c.f1))
+         Output: (ROW(b.f1, c.f1 AS f1))
          ->  Seq Scan on public.int4_tbl a
                Output: a.f1
          ->  Materialize
-               Output: (ROW(b.f1, c.f1))
+               Output: (ROW(b.f1, c.f1 AS f1))
                ->  Nested Loop
-                     Output: ROW(b.f1, c.f1)
+                     Output: ROW(b.f1, c.f1 AS f1)
                      ->  Seq Scan on public.int4_tbl b
                            Output: b.f1
                      ->  Materialize
@@ -11319,7 +11319,7 @@ select ss.j from
                                  Output: c.f1
    ->  Append
          ->  Result
-               Output: (ROW(b.f1, c.f1))
+               Output: (ROW(b.f1, c.f1 AS f1))
          ->  Result
                Output: NULL::record
 (21 rows)
@@ -11332,18 +11332,18 @@ select * from
      left join (int4_tbl b cross join int4_tbl c) j on true
      left join lateral (select j as k from int4_tbl d) v on true
    where v.k::text is not null) ss;
-                         QUERY PLAN                          
--------------------------------------------------------------
+                          QUERY PLAN                           
+---------------------------------------------------------------
  Nested Loop
-   Output: ((ROW(b.f1, c.f1)))
+   Output: ((ROW(b.f1, c.f1 AS f1)))
    ->  Nested Loop Left Join
-         Output: (ROW(b.f1, c.f1))
+         Output: (ROW(b.f1, c.f1 AS f1))
          ->  Seq Scan on public.int4_tbl a
                Output: a.f1
          ->  Materialize
-               Output: (ROW(b.f1, c.f1))
+               Output: (ROW(b.f1, c.f1 AS f1))
                ->  Nested Loop
-                     Output: ROW(b.f1, c.f1)
+                     Output: ROW(b.f1, c.f1 AS f1)
                      ->  Seq Scan on public.int4_tbl b
                            Output: b.f1
                      ->  Materialize
@@ -11351,8 +11351,8 @@ select * from
                            ->  Seq Scan on public.int4_tbl c
                                  Output: c.f1
    ->  Seq Scan on public.int4_tbl d
-         Output: (ROW(b.f1, c.f1))
-         Filter: (((ROW(b.f1, c.f1)))::text IS NOT NULL)
+         Output: (ROW(b.f1, c.f1 AS f1))
+         Filter: (((ROW(b.f1, c.f1 AS f1)))::text IS NOT NULL)
 (19 rows)
 
 -- join alias Var needing a PHV, inside the PHV that grouping sets put around
@@ -11364,25 +11364,25 @@ select ss.x, count(*) from
   cross join lateral (select j as x) ss
 where ss.x::text is not null
 group by rollup (ss.x);
-                         QUERY PLAN                         
-------------------------------------------------------------
+                           QUERY PLAN                            
+-----------------------------------------------------------------
  GroupAggregate
-   Output: (ROW(b.f1, 1)), count(*)
-   Group Key: (ROW(b.f1, 1))
+   Output: (ROW(b.f1, 1 AS c)), count(*)
+   Group Key: (ROW(b.f1, 1 AS c))
    Group Key: ()
    ->  Sort
-         Output: (ROW(b.f1, 1))
-         Sort Key: (ROW(b.f1, 1))
+         Output: (ROW(b.f1, 1 AS c))
+         Sort Key: (ROW(b.f1, 1 AS c))
          ->  Hash Left Join
-               Output: (ROW(b.f1, 1))
+               Output: (ROW(b.f1, 1 AS c))
                Hash Cond: (a.q1 = b.f1)
-               Filter: (((ROW(b.f1, 1)))::text IS NOT NULL)
+               Filter: (((ROW(b.f1, 1 AS c)))::text IS NOT NULL)
                ->  Seq Scan on public.int8_tbl a
                      Output: a.q1, a.q2
                ->  Hash
-                     Output: b.f1, (ROW(b.f1, 1))
+                     Output: b.f1, (ROW(b.f1, 1 AS c))
                      ->  Seq Scan on public.int4_tbl b
-                           Output: b.f1, ROW(b.f1, 1)
+                           Output: b.f1, ROW(b.f1, 1 AS c)
 (17 rows)
 
 select ss.x, count(*) from
@@ -12485,8 +12485,8 @@ from int4_tbl i4,
            where length(j::text) > 3) ss(y) on true
 where i4.f1 = 0
 order by 1, 2;
-                               QUERY PLAN                                
--------------------------------------------------------------------------
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
  Sort
    Output: i4.f1, i8.q1, (1)
    Sort Key: i8.q1
@@ -12504,7 +12504,7 @@ order by 1, 2;
                      ->  Nested Loop Left Join
                            Output: 1
                            Join Filter: false
-                           Filter: (length((ROW(i4.f1, (1)))::text) > 3)
+                           Filter: (length((ROW(i4.f1, (1) AS "?column?"))::text) > 3)
                            ->  Result
                            ->  Result
                                  Output: 1
