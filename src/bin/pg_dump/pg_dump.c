@@ -50,6 +50,7 @@
 #include "catalog/pg_class_d.h"
 #include "catalog/pg_constraint_d.h"
 #include "catalog/pg_default_acl_d.h"
+#include "catalog/pg_enum_d.h"
 #include "catalog/pg_largeobject_d.h"
 #include "catalog/pg_largeobject_metadata_d.h"
 #include "catalog/pg_proc_d.h"
@@ -291,6 +292,7 @@ static void dumpExtension(Archive *fout, const ExtensionInfo *extinfo);
 static void dumpType(Archive *fout, const TypeInfo *tyinfo);
 static void dumpBaseType(Archive *fout, const TypeInfo *tyinfo);
 static void dumpEnumType(Archive *fout, const TypeInfo *tyinfo);
+static void dumpEnumDisable(Archive *fout, const EnumDisableInfo *edinfo);
 static void dumpRangeType(Archive *fout, const TypeInfo *tyinfo);
 static void dumpUndefinedType(Archive *fout, const TypeInfo *tyinfo);
 static void dumpDomain(Archive *fout, const TypeInfo *tyinfo);
@@ -6344,6 +6346,7 @@ getTypes(Archive *fout)
 	PQExpBuffer query = createPQExpBuffer();
 	TypeInfo   *tyinfo;
 	ShellTypeInfo *stinfo;
+	EnumDisableInfo *edinfo;
 	int			i_tableoid;
 	int			i_oid;
 	int			i_typname;
@@ -6358,6 +6361,7 @@ getTypes(Archive *fout)
 	int			i_typisdefined;
 	int			i_isarray;
 	int			i_typarray;
+	int			i_hasdisabled;
 
 	/*
 	 * we include even the built-in types because those may be used as array
@@ -6383,8 +6387,19 @@ getTypes(Archive *fout)
 						 "ELSE (SELECT relkind FROM pg_class WHERE oid = typrelid) END AS typrelkind, "
 						 "typtype, typisdefined, "
 						 "typname[0] = '_' AND typelem != 0 AND "
-						 "(SELECT typarray FROM pg_type te WHERE oid = pg_type.typelem) = oid AS isarray "
-						 "FROM pg_type");
+						 "(SELECT typarray FROM pg_type te WHERE oid = pg_type.typelem) = oid AS isarray, ");
+
+	if (fout->remoteVersion >= 200000)
+		appendPQExpBufferStr(query,
+							 "typtype = " CppAsString2(TYPTYPE_ENUM) " AND "
+							 "EXISTS (SELECT FROM pg_enum "
+							 "WHERE enumtypid = pg_type.oid AND "
+							 "enumstatus = " CppAsString2(ENUMSTATUS_DISABLED) ") AS hasdisabled ");
+	else
+		appendPQExpBufferStr(query,
+							 "false AS hasdisabled ");
+
+	appendPQExpBufferStr(query, "FROM pg_type");
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -6406,6 +6421,7 @@ getTypes(Archive *fout)
 	i_typisdefined = PQfnumber(res, "typisdefined");
 	i_isarray = PQfnumber(res, "isarray");
 	i_typarray = PQfnumber(res, "typarray");
+	i_hasdisabled = PQfnumber(res, "hasdisabled");
 
 	for (i = 0; i < ntups; i++)
 	{
@@ -6491,6 +6507,24 @@ getTypes(Archive *fout)
 			 * this is taken care of while sorting dependencies.
 			 */
 			stinfo->dobj.dump = DUMP_COMPONENT_NONE;
+		}
+
+		/*
+		 * If it's an enum type with disabled values, make a DumpableObject
+		 * for disabling them.  As above, this doesn't have a catId.
+		 */
+		if ((tyinfo[i].dobj.dump & DUMP_COMPONENT_DEFINITION) &&
+			strcmp(PQgetvalue(res, i, i_hasdisabled), "t") == 0)
+		{
+			edinfo = pg_malloc_object(EnumDisableInfo);
+			edinfo->dobj.objType = DO_ENUM_DISABLE;
+			edinfo->dobj.catId = nilCatalogId;
+			AssignDumpId(&edinfo->dobj);
+			edinfo->dobj.name = pg_strdup(tyinfo[i].dobj.name);
+			edinfo->dobj.namespace = tyinfo[i].dobj.namespace;
+			edinfo->dobj.dump = DUMP_COMPONENT_DEFINITION;
+			edinfo->enumType = &(tyinfo[i]);
+			addObjectDependency(&edinfo->dobj, tyinfo[i].dobj.dumpId);
 		}
 	}
 
@@ -11810,6 +11844,9 @@ dumpDumpableObject(Archive *fout, DumpableObject *dobj)
 			dumpStatisticsExt(fout, (const StatsExtInfo *) dobj);
 			dumpStatisticsExtStats(fout, (const StatsExtInfo *) dobj);
 			break;
+		case DO_ENUM_DISABLE:
+			dumpEnumDisable(fout, (const EnumDisableInfo *) dobj);
+			break;
 		case DO_REFRESH_MATVIEW:
 			refreshMatViewData(fout, (const TableDataInfo *) dobj);
 			break;
@@ -12182,6 +12219,7 @@ dumpEnumType(Archive *fout, const TypeInfo *tyinfo)
 	char	   *qualtypname;
 	char	   *label;
 	int			i_enumlabel;
+	int			i_enumoldlabel;
 	int			i_oid;
 
 	if (!fout->is_prepared[PREPQUERY_DUMPENUMTYPE])
@@ -12189,10 +12227,19 @@ dumpEnumType(Archive *fout, const TypeInfo *tyinfo)
 		/* Set up query for enum-specific details */
 		appendPQExpBufferStr(query,
 							 "PREPARE dumpEnumType(pg_catalog.oid) AS\n"
-							 "SELECT oid, enumlabel "
+							 "SELECT oid, enumlabel, ");
+		if (fout->remoteVersion >= 200000)
+			appendPQExpBufferStr(query, "enumoldlabel ");
+		else
+			appendPQExpBufferStr(query, "NULL AS enumoldlabel ");
+		appendPQExpBufferStr(query,
 							 "FROM pg_catalog.pg_enum "
-							 "WHERE enumtypid = $1 "
-							 "ORDER BY enumsortorder");
+							 "WHERE enumtypid = $1 ");
+		/* Dropped values are of interest only for binary upgrade */
+		if (fout->remoteVersion >= 200000 && !dopt->binary_upgrade)
+			appendPQExpBufferStr(query,
+								 "AND enumstatus <> " CppAsString2(ENUMSTATUS_DROPPED) " ");
+		appendPQExpBufferStr(query, "ORDER BY enumsortorder");
 
 		ExecuteSqlStatement(fout, query->data);
 
@@ -12245,6 +12292,7 @@ dumpEnumType(Archive *fout, const TypeInfo *tyinfo)
 	{
 		i_oid = PQfnumber(res, "oid");
 		i_enumlabel = PQfnumber(res, "enumlabel");
+		i_enumoldlabel = PQfnumber(res, "enumoldlabel");
 
 		/* Labels with dump-assigned (preserved) oids */
 		for (i = 0; i < num; i++)
@@ -12259,7 +12307,20 @@ dumpEnumType(Archive *fout, const TypeInfo *tyinfo)
 							  enum_oid);
 			appendPQExpBuffer(q, "ALTER TYPE %s ADD VALUE ", qualtypname);
 			appendStringLiteralAH(q, label, fout);
-			appendPQExpBufferStr(q, ";\n\n");
+			appendPQExpBufferStr(q, ";\n");
+
+			/* As with dropped columns, mark dropped values after the fact */
+			if (!PQgetisnull(res, i, i_enumoldlabel))
+			{
+				appendPQExpBufferStr(q,
+									 "UPDATE pg_catalog.pg_enum\n"
+									 "SET enumstatus = " CppAsString2(ENUMSTATUS_DROPPED) ", "
+									 "enumoldlabel = ");
+				appendStringLiteralAH(q, PQgetvalue(res, i, i_enumoldlabel), fout);
+				appendPQExpBuffer(q, "\nWHERE oid = '%u'::pg_catalog.oid;\n",
+								  enum_oid);
+			}
+			appendPQExpBufferChar(q, '\n');
 		}
 	}
 
@@ -12301,6 +12362,57 @@ dumpEnumType(Archive *fout, const TypeInfo *tyinfo)
 	destroyPQExpBuffer(query);
 	pg_free(qtypname);
 	pg_free(qualtypname);
+}
+
+/*
+ * dumpEnumDisable
+ *	  writes out to fout the commands to disable values of an enum type
+ */
+static void
+dumpEnumDisable(Archive *fout, const EnumDisableInfo *edinfo)
+{
+	const TypeInfo *tyinfo = edinfo->enumType;
+	PQExpBuffer q;
+	PQExpBuffer query;
+	PGresult   *res;
+
+	/* Do nothing if not dumping schema */
+	if (!fout->dopt->dumpSchema)
+		return;
+
+	q = createPQExpBuffer();
+	query = createPQExpBuffer();
+
+	appendPQExpBuffer(query,
+					  "SELECT enumlabel "
+					  "FROM pg_catalog.pg_enum "
+					  "WHERE enumtypid = '%u'::pg_catalog.oid "
+					  "AND enumstatus = " CppAsString2(ENUMSTATUS_DISABLED) " "
+					  "ORDER BY enumsortorder",
+					  tyinfo->dobj.catId.oid);
+
+	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
+
+	for (int i = 0; i < PQntuples(res); i++)
+	{
+		appendPQExpBuffer(q, "ALTER TYPE %s DISABLE VALUE ",
+						  fmtQualifiedDumpable(tyinfo));
+		appendStringLiteralAH(q, PQgetvalue(res, i, 0), fout);
+		appendPQExpBufferStr(q, ";\n");
+	}
+
+	if (edinfo->dobj.dump & DUMP_COMPONENT_DEFINITION)
+		ArchiveEntry(fout, edinfo->dobj.catId, edinfo->dobj.dumpId,
+					 ARCHIVE_OPTS(.tag = edinfo->dobj.name,
+								  .namespace = edinfo->dobj.namespace->dobj.name,
+								  .owner = tyinfo->rolname,
+								  .description = "DISABLED ENUM VALUES",
+								  .section = SECTION_POST_DATA,
+								  .createStmt = q->data));
+
+	PQclear(res);
+	destroyPQExpBuffer(q);
+	destroyPQExpBuffer(query);
 }
 
 /*
@@ -20610,6 +20722,7 @@ addBoundaryDependencies(DumpableObject **dobjs, int numObjs,
 			case DO_INDEX:
 			case DO_INDEX_ATTACH:
 			case DO_STATSEXT:
+			case DO_ENUM_DISABLE:
 			case DO_REFRESH_MATVIEW:
 			case DO_TRIGGER:
 			case DO_EVENT_TRIGGER:

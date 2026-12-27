@@ -2765,6 +2765,7 @@ aclcheck_error(AclResult aclerr, ObjectType objtype,
 					case OBJECT_DEFAULT:
 					case OBJECT_DEFACL:
 					case OBJECT_DOMCONSTRAINT:
+					case OBJECT_ENUM_VALUE:
 					case OBJECT_PUBLICATION_EXCLUDED_REL:
 					case OBJECT_PUBLICATION_NAMESPACE:
 					case OBJECT_PUBLICATION_REL:
@@ -2906,6 +2907,7 @@ aclcheck_error(AclResult aclerr, ObjectType objtype,
 					case OBJECT_DEFAULT:
 					case OBJECT_DEFACL:
 					case OBJECT_DOMCONSTRAINT:
+					case OBJECT_ENUM_VALUE:
 					case OBJECT_PARAMETER_ACL:
 					case OBJECT_PUBLICATION_EXCLUDED_REL:
 					case OBJECT_PUBLICATION_NAMESPACE:

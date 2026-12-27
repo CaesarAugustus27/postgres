@@ -52,6 +52,7 @@
 
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_class_d.h"
+#include "catalog/pg_enum_d.h"
 #include "common.h"
 #include "common/keywords.h"
 #include "libpq-fe.h"
@@ -411,12 +412,12 @@ do { \
 	set_completion_reference(type); \
 	if (text[0] == '\'' || \
 		start == 0 || rl_line_buffer[start - 1] != '\'') \
-		completion_squery = &(Query_for_list_of_enum_values_quoted); \
+		completion_squery = Query_for_list_of_enum_values_quoted; \
 	else \
-		completion_squery = &(Query_for_list_of_enum_values_unquoted); \
+		completion_squery = Query_for_list_of_enum_values_unquoted; \
 	completion_charpp = NULL; \
 	completion_verbatim = true; \
-	matches = rl_completion_matches(text, complete_from_schema_query); \
+	matches = rl_completion_matches(text, complete_from_versioned_schema_query); \
 } while (0)
 
 /*
@@ -622,22 +623,46 @@ static const SchemaQuery Query_for_list_of_domains = {
 	.result = "t.typname",
 };
 
-static const SchemaQuery Query_for_list_of_enum_values_quoted = {
-	.catname = "pg_catalog.pg_enum e, pg_catalog.pg_type t",
-	.selcondition = "t.oid = e.enumtypid",
-	.result = "pg_catalog.quote_literal(enumlabel)",
-	.refname = "t.typname",
-	.refviscondition = "pg_catalog.pg_type_is_visible(t.oid)",
-	.refnamespace = "t.typnamespace",
+static const SchemaQuery Query_for_list_of_enum_values_quoted[] = {
+	{
+		.min_server_version = 200000,
+		.catname = "pg_catalog.pg_enum e, pg_catalog.pg_type t",
+		.selcondition = "t.oid = e.enumtypid AND "
+		"e.enumstatus <> " CppAsString2(ENUMSTATUS_DROPPED),
+		.result = "pg_catalog.quote_literal(enumlabel)",
+		.refname = "t.typname",
+		.refviscondition = "pg_catalog.pg_type_is_visible(t.oid)",
+		.refnamespace = "t.typnamespace",
+	},
+	{
+		.catname = "pg_catalog.pg_enum e, pg_catalog.pg_type t",
+		.selcondition = "t.oid = e.enumtypid",
+		.result = "pg_catalog.quote_literal(enumlabel)",
+		.refname = "t.typname",
+		.refviscondition = "pg_catalog.pg_type_is_visible(t.oid)",
+		.refnamespace = "t.typnamespace",
+	}
 };
 
-static const SchemaQuery Query_for_list_of_enum_values_unquoted = {
-	.catname = "pg_catalog.pg_enum e, pg_catalog.pg_type t",
-	.selcondition = "t.oid = e.enumtypid",
-	.result = "e.enumlabel",
-	.refname = "t.typname",
-	.refviscondition = "pg_catalog.pg_type_is_visible(t.oid)",
-	.refnamespace = "t.typnamespace",
+static const SchemaQuery Query_for_list_of_enum_values_unquoted[] = {
+	{
+		.min_server_version = 200000,
+		.catname = "pg_catalog.pg_enum e, pg_catalog.pg_type t",
+		.selcondition = "t.oid = e.enumtypid AND "
+		"e.enumstatus <> " CppAsString2(ENUMSTATUS_DROPPED),
+		.result = "e.enumlabel",
+		.refname = "t.typname",
+		.refviscondition = "pg_catalog.pg_type_is_visible(t.oid)",
+		.refnamespace = "t.typnamespace",
+	},
+	{
+		.catname = "pg_catalog.pg_enum e, pg_catalog.pg_type t",
+		.selcondition = "t.oid = e.enumtypid",
+		.result = "e.enumlabel",
+		.refname = "t.typname",
+		.refviscondition = "pg_catalog.pg_type_is_visible(t.oid)",
+		.refnamespace = "t.typnamespace",
+	}
 };
 
 /* Note: this intentionally accepts aggregates as well as plain functions */
@@ -3180,11 +3205,17 @@ match_previous_words(int pattern_id,
 	/* complete ALTER TYPE <foo> with actions */
 	else if (Matches("ALTER", "TYPE", MatchAny))
 		COMPLETE_WITH("ADD ATTRIBUTE", "ADD VALUE", "ALTER ATTRIBUTE",
-					  "DROP ATTRIBUTE",
-					  "OWNER TO", "RENAME", "SET SCHEMA", "SET (");
+					  "DISABLE VALUE", "DROP ATTRIBUTE", "DROP VALUE",
+					  "ENABLE VALUE", "OWNER TO", "RENAME", "SET SCHEMA", "SET (");
 	/* complete ALTER TYPE <foo> ADD with actions */
 	else if (Matches("ALTER", "TYPE", MatchAny, "ADD"))
 		COMPLETE_WITH("ATTRIBUTE", "VALUE");
+	/* complete ALTER TYPE <foo> DROP with actions */
+	else if (Matches("ALTER", "TYPE", MatchAny, "DROP"))
+		COMPLETE_WITH("ATTRIBUTE", "VALUE");
+	/* complete ALTER TYPE <foo> ENABLE|DISABLE with VALUE */
+	else if (Matches("ALTER", "TYPE", MatchAny, "ENABLE|DISABLE"))
+		COMPLETE_WITH("VALUE");
 	/* ALTER TYPE <foo> RENAME	*/
 	else if (Matches("ALTER", "TYPE", MatchAny, "RENAME"))
 		COMPLETE_WITH("ATTRIBUTE", "TO", "VALUE");
@@ -3207,8 +3238,8 @@ match_previous_words(int pattern_id,
 	/* complete ALTER TYPE ADD ATTRIBUTE <foo> <footype> with CASCADE/RESTRICT */
 	else if (Matches("ALTER", "TYPE", MatchAny, "ADD", "ATTRIBUTE", MatchAny, MatchAny))
 		COMPLETE_WITH("CASCADE", "RESTRICT");
-	/* complete ALTER TYPE DROP ATTRIBUTE <foo> with CASCADE/RESTRICT */
-	else if (Matches("ALTER", "TYPE", MatchAny, "DROP", "ATTRIBUTE", MatchAny))
+	/* complete ALTER TYPE DROP ATTRIBUTE|VALUE <foo> with CASCADE/RESTRICT */
+	else if (Matches("ALTER", "TYPE", MatchAny, "DROP", "ATTRIBUTE|VALUE", MatchAny))
 		COMPLETE_WITH("CASCADE", "RESTRICT");
 	/* ALTER TYPE ALTER ATTRIBUTE <foo> */
 	else if (Matches("ALTER", "TYPE", MatchAny, "ALTER", "ATTRIBUTE", MatchAny))
@@ -3216,8 +3247,12 @@ match_previous_words(int pattern_id,
 	/* ALTER TYPE ALTER ATTRIBUTE <foo> TYPE <footype> */
 	else if (Matches("ALTER", "TYPE", MatchAny, "ALTER", "ATTRIBUTE", MatchAny, "TYPE", MatchAny))
 		COMPLETE_WITH("CASCADE", "RESTRICT");
-	/* complete ALTER TYPE <sth> RENAME VALUE with list of enum values */
-	else if (Matches("ALTER", "TYPE", MatchAny, "RENAME", "VALUE"))
+
+	/*
+	 * complete ALTER TYPE <sth> RENAME/ENABLE/DISABLE/DROP VALUE with list of
+	 * enum values
+	 */
+	else if (Matches("ALTER", "TYPE", MatchAny, "RENAME|ENABLE|DISABLE|DROP", "VALUE"))
 		COMPLETE_WITH_ENUM_VALUE(prev3_wd);
 	/* ALTER TYPE <foo> SET */
 	else if (Matches("ALTER", "TYPE", MatchAny, "SET"))

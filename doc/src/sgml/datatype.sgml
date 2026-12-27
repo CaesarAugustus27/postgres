@@ -3330,10 +3330,10 @@ SELECT person.name, holidays.num_weeks FROM person, holidays
 
     <para>
      Although enum types are primarily intended for static sets of values,
-     there is support for adding new values to an existing enum type, and for
-     renaming values (see <xref linkend="sql-altertype"/>).  Existing values
-     cannot be removed from an enum type, nor can the sort ordering of such
-     values be changed, short of dropping and re-creating the enum type.
+     there is support for adding new values to an existing enum type, for
+     renaming values, and for removing values that are not in use anymore (see
+     <xref linkend="sql-altertype"/>).  The sort ordering of existing values
+     cannot be changed, short of dropping and re-creating the enum type.
     </para>
 
     <para>

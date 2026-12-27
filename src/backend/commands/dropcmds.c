@@ -502,6 +502,7 @@ does_not_exist_skipping(ObjectType objtype, Node *object)
 		case OBJECT_DEFAULT:
 		case OBJECT_DEFACL:
 		case OBJECT_DOMCONSTRAINT:
+		case OBJECT_ENUM_VALUE:
 		case OBJECT_LARGEOBJECT:
 		case OBJECT_PARAMETER_ACL:
 		case OBJECT_PUBLICATION_EXCLUDED_REL:

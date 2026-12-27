@@ -23,6 +23,7 @@
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_constraint_d.h"
 #include "catalog/pg_default_acl_d.h"
+#include "catalog/pg_enum_d.h"
 #include "catalog/pg_proc_d.h"
 #include "catalog/pg_publication_d.h"
 #include "catalog/pg_statistic_ext_d.h"
@@ -644,17 +645,28 @@ describeTypes(const char *pattern, bool verbose, bool showSystem)
 						  "    ELSE CAST(t.typlen AS pg_catalog.text)\n"
 						  "  END AS \"%s\",\n"
 						  "  pg_catalog.array_to_string(\n"
-						  "      ARRAY(\n"
-						  "          SELECT e.enumlabel\n"
-						  "          FROM pg_catalog.pg_enum e\n"
-						  "          WHERE e.enumtypid = t.oid\n"
+						  "      ARRAY(\n",
+						  gettext_noop("Internal name"),
+						  gettext_noop("Size"));
+		if (pset.sversion >= 200000)
+			appendPQExpBuffer(&buf,
+							  "          SELECT e.enumlabel ||\n"
+							  "            CASE WHEN e.enumstatus = " CppAsString2(ENUMSTATUS_DISABLED) " THEN ' (%s)' ELSE '' END\n"
+							  "          FROM pg_catalog.pg_enum e\n"
+							  "          WHERE e.enumtypid = t.oid AND\n"
+							  "            e.enumstatus <> " CppAsString2(ENUMSTATUS_DROPPED) "\n",
+							  gettext_noop("disabled"));
+		else
+			appendPQExpBufferStr(&buf,
+								 "          SELECT e.enumlabel\n"
+								 "          FROM pg_catalog.pg_enum e\n"
+								 "          WHERE e.enumtypid = t.oid\n");
+		appendPQExpBuffer(&buf,
 						  "          ORDER BY e.enumsortorder\n"
 						  "      ),\n"
 						  "      E'\\n'\n"
 						  "  ) AS \"%s\",\n"
 						  "  pg_catalog.pg_get_userbyid(t.typowner) AS \"%s\",\n",
-						  gettext_noop("Internal name"),
-						  gettext_noop("Size"),
 						  gettext_noop("Elements"),
 						  gettext_noop("Owner"));
 		printACLColumn(&buf, "t.typacl");

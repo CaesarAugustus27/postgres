@@ -118,4 +118,10 @@ CREATE TYPE rainbow AS ENUM ('red', 'orange', 'yellow', 'green', 'blue', 'purple
     apply these functions to a table column or function argument than to
     a hardwired type name as used in the examples.
    </para>
+
+   <para>
+    Values that have been disabled using <link
+    linkend="sql-altertype"><command>ALTER TYPE ... DISABLE
+    VALUE</command></link> are left out of the results of these functions.
+   </para>
  </sect1>

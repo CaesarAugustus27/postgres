@@ -29,6 +29,7 @@
 #include "utils/catcache.h"
 #include "utils/fmgroids.h"
 #include "utils/hsearch.h"
+#include "utils/inval.h"
 #include "utils/memutils.h"
 #include "utils/syscache.h"
 
@@ -64,6 +65,7 @@ static HTAB *uncommitted_enum_values = NULL;
 
 static void init_uncommitted_enum_types(void);
 static void init_uncommitted_enum_values(void);
+static void InvalidateEnumTypePlans(Oid enumTypeOid);
 static bool EnumTypeUncommitted(Oid typ_id);
 static void RenumberEnumType(Relation pg_enum, HeapTuple *existing, int nelems);
 static int	sort_order_cmp(const void *p1, const void *p2);
@@ -200,6 +202,8 @@ EnumValuesCreate(Oid enumTypeOid, List *vals)
 
 		namestrcpy(enumlabel, lab);
 		slot[slotCount]->tts_values[Anum_pg_enum_enumlabel - 1] = NameGetDatum(enumlabel);
+		slot[slotCount]->tts_values[Anum_pg_enum_enumstatus - 1] = CharGetDatum(ENUMSTATUS_ENABLED);
+		slot[slotCount]->tts_isnull[Anum_pg_enum_enumoldlabel - 1] = true;
 
 		ExecStoreVirtualTuple(slot[slotCount]);
 		slotCount++;
@@ -348,20 +352,25 @@ AddEnumLabel(Oid enumTypeOid,
 							   CStringGetDatum(newVal));
 	if (HeapTupleIsValid(enum_tup))
 	{
+		bool		disabled;
+
+		disabled = ((Form_pg_enum) GETSTRUCT(enum_tup))->enumstatus == ENUMSTATUS_DISABLED;
 		ReleaseSysCache(enum_tup);
 		if (skipIfExists)
 		{
 			ereport(NOTICE,
 					(errcode(ERRCODE_DUPLICATE_OBJECT),
 					 errmsg("enum label \"%s\" already exists, skipping",
-							newVal)));
+							newVal),
+					 disabled ? errhint("The value is disabled.  Use ALTER TYPE ... ENABLE VALUE to allow using it again.") : 0));
 			return;
 		}
 		else
 			ereport(ERROR,
 					(errcode(ERRCODE_DUPLICATE_OBJECT),
 					 errmsg("enum label \"%s\" already exists",
-							newVal)));
+							newVal),
+					 disabled ? errhint("The value is disabled.  Use ALTER TYPE ... ENABLE VALUE to allow using it again.") : 0));
 	}
 
 	pg_enum = table_open(EnumRelationId, RowExclusiveLock);
@@ -369,7 +378,11 @@ AddEnumLabel(Oid enumTypeOid,
 	/* If we have to renumber the existing members, we restart from here */
 restart:
 
-	/* Get the list of existing members of the enum */
+	/*
+	 * Get the list of existing members of the enum.  This includes dropped
+	 * ones: they still have a place in the sort order, and the new value has
+	 * to compare correctly to them, since they might be present in indexes.
+	 */
 	list = SearchSysCacheList1(ENUMTYPOIDNAME,
 							   ObjectIdGetDatum(enumTypeOid));
 	nelems = list->n_members;
@@ -409,7 +422,8 @@ restart:
 		{
 			Form_pg_enum en = (Form_pg_enum) GETSTRUCT(existing[nbr_index]);
 
-			if (strcmp(NameStr(en->enumlabel), neighbor) == 0)
+			if (en->enumstatus != ENUMSTATUS_DROPPED &&
+				strcmp(NameStr(en->enumlabel), neighbor) == 0)
 				break;
 		}
 		if (nbr_index >= nelems)
@@ -582,6 +596,8 @@ restart:
 	values[Anum_pg_enum_enumsortorder - 1] = Float4GetDatum(newelemorder);
 	namestrcpy(&enumlabel, newVal);
 	values[Anum_pg_enum_enumlabel - 1] = NameGetDatum(&enumlabel);
+	values[Anum_pg_enum_enumstatus - 1] = CharGetDatum(ENUMSTATUS_ENABLED);
+	nulls[Anum_pg_enum_enumoldlabel - 1] = true;
 	enum_tup = heap_form_tuple(RelationGetDescr(pg_enum), values, nulls);
 	CatalogTupleInsert(pg_enum, enum_tup);
 	heap_freetuple(enum_tup);
@@ -665,7 +681,8 @@ RenameEnumLabel(Oid enumTypeOid,
 	{
 		enum_tup = &(list->members[i]->tuple);
 		en = (Form_pg_enum) GETSTRUCT(enum_tup);
-		if (strcmp(NameStr(en->enumlabel), oldVal) == 0)
+		if (en->enumstatus != ENUMSTATUS_DROPPED &&
+			strcmp(NameStr(en->enumlabel), oldVal) == 0)
 			old_tup = enum_tup;
 		if (strcmp(NameStr(en->enumlabel), newVal) == 0)
 			found_new = true;
@@ -693,6 +710,200 @@ RenameEnumLabel(Oid enumTypeOid,
 	heap_freetuple(enum_tup);
 
 	table_close(pg_enum, RowExclusiveLock);
+}
+
+
+/*
+ * SetEnumLabelEnabled
+ *		Enable or disable a label in an enum set.
+ *
+ * Disabling a label makes the input functions reject it.  Existing uses of
+ * the value are not affected.
+ */
+void
+SetEnumLabelEnabled(Oid enumTypeOid, const char *label, bool enable)
+{
+	Relation	pg_enum;
+	HeapTuple	enum_tup;
+	Form_pg_enum en;
+	Oid			enumValueOid;
+	char		newstatus;
+
+	/* Lock out other changes of the enum type, as in RenameEnumLabel */
+	LockDatabaseObject(TypeRelationId, enumTypeOid, 0, ExclusiveLock);
+
+	pg_enum = table_open(EnumRelationId, RowExclusiveLock);
+
+	enumValueOid = get_enum_value_oid(enumTypeOid, label, false);
+	enum_tup = SearchSysCacheCopy1(ENUMOID, ObjectIdGetDatum(enumValueOid));
+	if (!HeapTupleIsValid(enum_tup))
+		elog(ERROR, "cache lookup failed for enum value %u", enumValueOid);
+	en = (Form_pg_enum) GETSTRUCT(enum_tup);
+
+	newstatus = enable ? ENUMSTATUS_ENABLED : ENUMSTATUS_DISABLED;
+	if (en->enumstatus != newstatus)
+	{
+		en->enumstatus = newstatus;
+		CatalogTupleUpdate(pg_enum, &enum_tup->t_self, enum_tup);
+
+		if (!enable)
+			InvalidateEnumTypePlans(enumTypeOid);
+	}
+
+	heap_freetuple(enum_tup);
+
+	table_close(pg_enum, RowExclusiveLock);
+}
+
+
+/*
+ * get_enum_value_oid
+ *		Look up a label of an enum type, and return the OID of its pg_enum row.
+ *
+ * Dropped values are never found.  If the label doesn't exist, return
+ * InvalidOid if missing_ok, else throw an error.
+ */
+Oid
+get_enum_value_oid(Oid enumTypeOid, const char *label, bool missing_ok)
+{
+	Oid			result = InvalidOid;
+
+	/* must check length to prevent Assert failure within SearchSysCache */
+	if (strlen(label) < NAMEDATALEN)
+	{
+		HeapTuple	enum_tup;
+
+		enum_tup = SearchSysCache2(ENUMTYPOIDNAME,
+								   ObjectIdGetDatum(enumTypeOid),
+								   CStringGetDatum(label));
+		if (HeapTupleIsValid(enum_tup))
+		{
+			Form_pg_enum en = (Form_pg_enum) GETSTRUCT(enum_tup);
+
+			if (en->enumstatus != ENUMSTATUS_DROPPED)
+				result = en->oid;
+			ReleaseSysCache(enum_tup);
+		}
+	}
+
+	if (!OidIsValid(result) && !missing_ok)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("\"%s\" is not an existing enum label",
+						label)));
+
+	return result;
+}
+
+
+/*
+ * RemoveEnumValueById
+ *		Guts of ALTER TYPE ... DROP VALUE.
+ *
+ * We don't remove the pg_enum row, but only mark it as dropped.  Even if no
+ * table contains the value anymore, it can still be present in non-leaf pages
+ * of indexes, so the comparison functions must be able to find its position
+ * in the sort order for as long as the type exists.
+ *
+ * As with dropped columns, the label is replaced by one that is unlikely to
+ * conflict with anything, so that the original label can be added again.  We
+ * save the original label for the output functions.  Queries whose snapshot
+ * is older than the removal of the last row containing the value can still
+ * encounter it (consider a pg_dump that is running meanwhile), and they should
+ * get the right answer.
+ *
+ * The caller is responsible for checking that the value isn't in use.
+ */
+void
+RemoveEnumValueById(Oid enumValueOid)
+{
+	Relation	pg_enum;
+	HeapTuple	enum_tup;
+	HeapTuple	newtup;
+	Form_pg_enum en;
+	Datum		values[Natts_pg_enum] = {0};
+	bool		nulls[Natts_pg_enum] = {0};
+	bool		replaces[Natts_pg_enum] = {0};
+	NameData	oldlabel;
+	NameData	newlabel;
+
+	pg_enum = table_open(EnumRelationId, RowExclusiveLock);
+
+	enum_tup = SearchSysCache1(ENUMOID, ObjectIdGetDatum(enumValueOid));
+	if (!HeapTupleIsValid(enum_tup))
+		elog(ERROR, "cache lookup failed for enum value %u", enumValueOid);
+	en = (Form_pg_enum) GETSTRUCT(enum_tup);
+	Assert(en->enumstatus != ENUMSTATUS_DROPPED);
+
+	namestrcpy(&oldlabel, NameStr(en->enumlabel));
+	snprintf(NameStr(newlabel), NAMEDATALEN,
+			 "........pg.dropped.%u........", enumValueOid);
+
+	values[Anum_pg_enum_enumlabel - 1] = NameGetDatum(&newlabel);
+	replaces[Anum_pg_enum_enumlabel - 1] = true;
+	values[Anum_pg_enum_enumstatus - 1] = CharGetDatum(ENUMSTATUS_DROPPED);
+	replaces[Anum_pg_enum_enumstatus - 1] = true;
+	values[Anum_pg_enum_enumoldlabel - 1] = NameGetDatum(&oldlabel);
+	replaces[Anum_pg_enum_enumoldlabel - 1] = true;
+
+	newtup = heap_modify_tuple(enum_tup, RelationGetDescr(pg_enum),
+							   values, nulls, replaces);
+	CatalogTupleUpdate(pg_enum, &newtup->t_self, newtup);
+
+	InvalidateEnumTypePlans(en->enumtypid);
+
+	heap_freetuple(newtup);
+	ReleaseSysCache(enum_tup);
+
+	table_close(pg_enum, RowExclusiveLock);
+}
+
+
+/*
+ * Test if the given enum value has been dropped.
+ */
+bool
+EnumValueIsDropped(Oid enumValueOid)
+{
+	HeapTuple	enum_tup;
+	bool		result = false;
+
+	enum_tup = SearchSysCache1(ENUMOID, ObjectIdGetDatum(enumValueOid));
+	if (HeapTupleIsValid(enum_tup))
+	{
+		result = ((Form_pg_enum) GETSTRUCT(enum_tup))->enumstatus == ENUMSTATUS_DROPPED;
+		ReleaseSysCache(enum_tup);
+	}
+
+	return result;
+}
+
+
+/*
+ * Make sure that cached plans containing constants of the enum type get
+ * rebuilt.
+ *
+ * A literal is looked up only once, during parse analysis, so without this a
+ * prepared INSERT could go on storing a value that isn't allowed anymore.
+ * The plans are marked as depending on the pg_type row (see fix_expr_common),
+ * which we don't otherwise change, so we have to send out the sinval message
+ * by hand.
+ */
+static void
+InvalidateEnumTypePlans(Oid enumTypeOid)
+{
+	Relation	pg_type;
+	HeapTuple	tup;
+
+	pg_type = table_open(TypeRelationId, RowExclusiveLock);
+
+	tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(enumTypeOid));
+	if (!HeapTupleIsValid(tup))
+		elog(ERROR, "cache lookup failed for type %u", enumTypeOid);
+	CacheInvalidateHeapTuple(pg_type, tup, NULL);
+	ReleaseSysCache(tup);
+
+	table_close(pg_type, RowExclusiveLock);
 }
 
 

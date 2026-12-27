@@ -36,9 +36,11 @@
 #include "access/relation.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "access/tupdesc_details.h"
 #include "access/xact.h"
 #include "catalog/binary_upgrade.h"
 #include "catalog/catalog.h"
+#include "catalog/dependency.h"
 #include "catalog/heap.h"
 #include "catalog/objectaccess.h"
 #include "catalog/pg_am.h"
@@ -48,6 +50,7 @@
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_depend.h"
 #include "catalog/pg_enum.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
@@ -65,10 +68,13 @@
 #include "parser/parse_expr.h"
 #include "parser/parse_func.h"
 #include "parser/parse_type.h"
+#include "storage/lmgr.h"
 #include "utils/builtins.h"
+#include "utils/enum.h"
 #include "utils/fmgroids.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
@@ -83,6 +89,24 @@ typedef struct
 	int		   *atts;			/* attribute numbers */
 	/* atts[] is of allocated length RelationGetNumberOfAttributes(rel) */
 } RelToCheck;
+
+/* working state for CheckEnumValueUnused() */
+typedef struct
+{
+	Oid			enumtypoid;		/* the enum type */
+	Oid			enumval;		/* the value we're looking for */
+	List	   *types;			/* OIDs of the enum type and all types that
+								 * can contain values of it */
+	StringInfoData detail;		/* description of the uses found so far */
+	int			nfound;			/* number of uses found so far */
+	bool		found_missing;	/* found it as "missing" value of a column? */
+} EnumValueSearch;
+
+/*
+ * Give up searching for further uses of an enum value after this many; we
+ * don't want to construct enormous error messages.
+ */
+#define MAX_REPORTED_ENUM_USES 100
 
 /* parameter structure for AlterTypeRecurse() */
 typedef struct
@@ -131,6 +155,10 @@ static Oid	findRangeSubtypeDiffFunction(List *procname, Oid subtype);
 static void validateDomainCheckConstraint(Oid domainoid, const char *ccbin);
 static void validateDomainNotNullConstraint(Oid domainoid);
 static List *get_rels_with_domain(Oid domainOid, LOCKMODE lockmode);
+static void DropEnumValue(Oid enumTypeOid, const char *label,
+						  DropBehavior behavior);
+static void CheckEnumValueUnused(Oid enumTypeOid, Oid enumValueOid,
+								 const char *label);
 static void checkEnumOwner(HeapTuple tup);
 static char *domainAddCheckConstraint(Oid domainOid, Oid domainNamespace,
 									  Oid baseTypeOid,
@@ -1321,7 +1349,7 @@ DefineEnum(CreateEnumStmt *stmt)
 
 /*
  * AlterEnum
- *		Adds a new label to an existing enum.
+ *		Implements all the ALTER TYPE forms that change the values of an enum.
  */
 ObjectAddress
 AlterEnum(AlterEnumStmt *stmt)
@@ -1344,17 +1372,25 @@ AlterEnum(AlterEnumStmt *stmt)
 
 	ReleaseSysCache(tup);
 
-	if (stmt->oldVal)
+	switch (stmt->kind)
 	{
-		/* Rename an existing label */
-		RenameEnumLabel(enum_type_oid, stmt->oldVal, stmt->newVal);
-	}
-	else
-	{
-		/* Add a new label */
-		AddEnumLabel(enum_type_oid, stmt->newVal,
-					 stmt->newValNeighbor, stmt->newValIsAfter,
-					 stmt->skipIfNewValExists);
+		case ALTER_ENUM_ADD_VALUE:
+			AddEnumLabel(enum_type_oid, stmt->newVal,
+						 stmt->newValNeighbor, stmt->newValIsAfter,
+						 stmt->skipIfNewValExists);
+			break;
+		case ALTER_ENUM_RENAME_VALUE:
+			RenameEnumLabel(enum_type_oid, stmt->oldVal, stmt->newVal);
+			break;
+		case ALTER_ENUM_ENABLE_VALUE:
+			SetEnumLabelEnabled(enum_type_oid, stmt->oldVal, true);
+			break;
+		case ALTER_ENUM_DISABLE_VALUE:
+			SetEnumLabelEnabled(enum_type_oid, stmt->oldVal, false);
+			break;
+		case ALTER_ENUM_DROP_VALUE:
+			DropEnumValue(enum_type_oid, stmt->oldVal, stmt->behavior);
+			break;
 	}
 
 	InvokeObjectPostAlterHook(TypeRelationId, enum_type_oid, 0);
@@ -1364,6 +1400,425 @@ AlterEnum(AlterEnumStmt *stmt)
 	return address;
 }
 
+
+/*
+ * DropEnumValue
+ *		Drop a value of an enum type, unless it's still in use.
+ *
+ * There are two kinds of uses.  Expressions stored in the catalogs, such as
+ * view definitions and column defaults, have pg_depend entries for the enum
+ * values they contain, so the dependency machinery takes care of them.  Data
+ * in tables is not tracked, so we have to scan all the tables that could
+ * contain the value.
+ *
+ * This is not bulletproof, for the same reason that adding a constraint to a
+ * domain isn't: a transaction that obtained the value before we got our locks
+ * can still store it after we commit.  The recommended way to avoid that is to
+ * disable the value beforehand and wait for older transactions to finish.  If
+ * it happens anyway, the result is a stray row that has a value the type
+ * doesn't list, but not a corrupt index; see RemoveEnumValueById().
+ */
+static void
+DropEnumValue(Oid enumTypeOid, const char *label, DropBehavior behavior)
+{
+	ObjectAddress address;
+
+	/*
+	 * Lock the type against concurrent changes, and also against concurrent
+	 * creation of columns of the type.  (Queries don't lock the types they
+	 * use, so this doesn't get in the way of those.)
+	 */
+	LockDatabaseObject(TypeRelationId, enumTypeOid, 0, AccessExclusiveLock);
+
+	ObjectAddressSet(address, EnumRelationId,
+					 get_enum_value_oid(enumTypeOid, label, false));
+
+	/*
+	 * Do the cheap part first.  If dropping the value cascades to a
+	 * materialized view, this also saves us from complaining about its
+	 * contents.
+	 */
+	performDeletion(&address, behavior, 0);
+
+	CheckEnumValueUnused(enumTypeOid, address.objectId, label);
+}
+
+/*
+ * enum_value_walker callback to look for one particular value
+ */
+static bool
+match_enum_value(Oid enumtypoid, Oid enumval, void *context)
+{
+	return enumval == *((Oid *) context);
+}
+
+/*
+ * Does the datum contain the enum value we're looking for?
+ */
+static bool
+datum_has_enum_value(EnumValueSearch *search, Datum value, Oid typid)
+{
+	/* Fast path for the most common case */
+	if (typid == search->enumtypoid)
+		return DatumGetObjectId(value) == search->enumval;
+
+	return enum_value_walker(value, typid, match_enum_value, &search->enumval);
+}
+
+/*
+ * Does the list, being part of a partition bound, contain the enum value?
+ */
+static bool
+partbound_has_enum_value(EnumValueSearch *search, List *datums)
+{
+	foreach_ptr(Node, node, datums)
+	{
+		Const	   *con;
+
+		if (IsA(node, PartitionRangeDatum))
+		{
+			PartitionRangeDatum *prd = (PartitionRangeDatum *) node;
+
+			if (prd->kind != PARTITION_RANGE_DATUM_VALUE)
+				continue;
+			node = prd->value;
+		}
+
+		con = castNode(Const, node);
+		if (!con->constisnull &&
+			datum_has_enum_value(search, con->constvalue, con->consttype))
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * Remember that we found a use of the enum value.
+ *
+ * fmt is an already translated message with one %s, for the description of
+ * the given relation or column.
+ */
+static void
+report_enum_value_use(EnumValueSearch *search, const char *fmt,
+					  Oid relid, AttrNumber attnum)
+{
+	ObjectAddress address;
+
+	ObjectAddressSubSet(address, RelationRelationId, relid, attnum);
+
+	/* separate entries with a newline */
+	if (search->nfound > 0)
+		appendStringInfoChar(&search->detail, '\n');
+	appendStringInfo(&search->detail, fmt,
+					 getObjectDescription(&address, false));
+	search->nfound++;
+}
+
+/*
+ * Look for an enum value in the bounds of all partitions of a table.
+ *
+ * We don't have pg_depend entries for these, because DROP ... CASCADE should
+ * not drop a partition along with its data.
+ */
+static void
+search_partition_bounds(EnumValueSearch *search, Relation rel)
+{
+	List	   *partitions;
+
+	/* Our lock on the parent prevents changes of the set of partitions */
+	partitions = find_inheritance_children(RelationGetRelid(rel), NoLock);
+
+	foreach_oid(partrelid, partitions)
+	{
+		HeapTuple	tuple;
+		Datum		datum;
+		bool		isnull;
+
+		tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(partrelid));
+		if (!HeapTupleIsValid(tuple))
+			elog(ERROR, "cache lookup failed for relation %u", partrelid);
+
+		datum = SysCacheGetAttr(RELOID, tuple, Anum_pg_class_relpartbound,
+								&isnull);
+		if (!isnull)
+		{
+			PartitionBoundSpec *bound;
+
+			bound = castNode(PartitionBoundSpec,
+							 stringToNode(TextDatumGetCString(datum)));
+			if (partbound_has_enum_value(search, bound->listdatums) ||
+				partbound_has_enum_value(search, bound->lowerdatums) ||
+				partbound_has_enum_value(search, bound->upperdatums))
+				report_enum_value_use(search,
+									  _("the partition bound of %s contains the value"),
+									  partrelid, 0);
+		}
+
+		ReleaseSysCache(tuple);
+	}
+}
+
+/*
+ * Look for an enum value in the data of a table or materialized view.
+ */
+static void
+search_table_data(EnumValueSearch *search, Relation rel)
+{
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	AttrNumber *attnums;
+	bool	   *found;
+	int			natts = 0;
+	int			nremaining;
+	Snapshot	snapshot;
+	TableScanDesc scan;
+	TupleTableSlot *slot;
+	MemoryContext tuplecxt;
+	MemoryContext oldcxt;
+
+	/* Identify the columns that can contain the value */
+	attnums = palloc_array(AttrNumber, tupdesc->natts);
+	found = palloc0_array(bool, tupdesc->natts);
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+
+		if (!attr->attisdropped &&
+			attr->attgenerated != ATTRIBUTE_GENERATED_VIRTUAL &&
+			list_member_oid(search->types, attr->atttypid))
+			attnums[natts++] = attr->attnum;
+	}
+	nremaining = natts;
+
+	/* Scan the table, until we have found the value in all columns */
+	tuplecxt = AllocSetContextCreate(CurrentMemoryContext,
+									 "enum value search",
+									 ALLOCSET_DEFAULT_SIZES);
+	snapshot = RegisterSnapshot(GetLatestSnapshot());
+	slot = table_slot_create(rel, NULL);
+	scan = table_beginscan(rel, snapshot, 0, NULL, SO_NONE);
+
+	while (nremaining > 0 &&
+		   table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		oldcxt = MemoryContextSwitchTo(tuplecxt);
+
+		for (int i = 0; i < natts; i++)
+		{
+			Datum		value;
+			bool		isnull;
+
+			if (found[i])
+				continue;
+
+			value = slot_getattr(slot, attnums[i], &isnull);
+			if (!isnull &&
+				datum_has_enum_value(search, value,
+									 TupleDescAttr(tupdesc, attnums[i] - 1)->atttypid))
+			{
+				found[i] = true;
+				nremaining--;
+			}
+		}
+
+		MemoryContextSwitchTo(oldcxt);
+		MemoryContextReset(tuplecxt);
+	}
+
+	table_endscan(scan);
+	ExecDropSingleTupleTableSlot(slot);
+	UnregisterSnapshot(snapshot);
+
+	for (int i = 0; i < natts; i++)
+	{
+		if (found[i])
+		{
+			report_enum_value_use(search, _("%s contains the value"),
+								  RelationGetRelid(rel), attnums[i]);
+			continue;
+		}
+
+		/*
+		 * The value could also be a column's "missing" value, even if there
+		 * is no row left that makes use of that.  pg_upgrade needs to
+		 * transfer it nonetheless, so it has to go away, too.
+		 */
+		if (tupdesc->constr && tupdesc->constr->missing)
+		{
+			AttrMissing *missing = &tupdesc->constr->missing[attnums[i] - 1];
+
+			if (missing->am_present &&
+				datum_has_enum_value(search, missing->am_value,
+									 TupleDescAttr(tupdesc, attnums[i] - 1)->atttypid))
+			{
+				report_enum_value_use(search,
+									  _("%s has the value recorded for rows older than the column"),
+									  RelationGetRelid(rel), attnums[i]);
+				search->found_missing = true;
+			}
+		}
+	}
+
+	MemoryContextDelete(tuplecxt);
+	pfree(attnums);
+	pfree(found);
+}
+
+/*
+ * Find all types that can contain values of an enum type, and all relations
+ * that make use of any of them.
+ *
+ * search->types is filled with the OIDs of the types, including the enum type
+ * itself.  The result is a list of the relations' OIDs.
+ *
+ * We lock the types as we go, to prevent concurrent sessions from adding more
+ * columns using them.  The relations are not locked.
+ */
+static List *
+find_enum_containers(EnumValueSearch *search)
+{
+	List	   *relids = NIL;
+	Relation	depRel;
+	ListCell   *lc;
+
+	depRel = table_open(DependRelationId, AccessShareLock);
+
+	search->types = list_make1_oid(search->enumtypoid);
+
+	/* Note that this loop adds to the list it's iterating over */
+	foreach(lc, search->types)
+	{
+		Oid			typid = lfirst_oid(lc);
+		ScanKeyData key[2];
+		SysScanDesc depScan;
+		HeapTuple	depTup;
+
+		LockDatabaseObject(TypeRelationId, typid, 0, AccessExclusiveLock);
+
+		ScanKeyInit(&key[0],
+					Anum_pg_depend_refclassid,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(TypeRelationId));
+		ScanKeyInit(&key[1],
+					Anum_pg_depend_refobjid,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(typid));
+
+		depScan = systable_beginscan(depRel, DependReferenceIndexId, true,
+									 NULL, 2, key);
+
+		while (HeapTupleIsValid(depTup = systable_getnext(depScan)))
+		{
+			Form_pg_depend pg_depend = (Form_pg_depend) GETSTRUCT(depTup);
+
+			if (pg_depend->classid == TypeRelationId)
+			{
+				/* An array, domain, range or multirange over the type */
+				search->types = list_append_unique_oid(search->types,
+													   pg_depend->objid);
+			}
+			else if (pg_depend->classid == RelationRelationId)
+			{
+				relids = list_append_unique_oid(relids, pg_depend->objid);
+
+				/*
+				 * If it's a column, then the relation's row type also
+				 * contains the type.  (A dependency of the relation as a
+				 * whole could come from a partition key expression.)
+				 */
+				if (pg_depend->objsubid > 0)
+				{
+					Oid			reltype = get_rel_type_id(pg_depend->objid);
+
+					if (OidIsValid(reltype))
+						search->types = list_append_unique_oid(search->types,
+															   reltype);
+				}
+			}
+		}
+
+		systable_endscan(depScan);
+	}
+
+	table_close(depRel, AccessShareLock);
+
+	return relids;
+}
+
+/*
+ * CheckEnumValueUnused
+ *		Throw an error if any table contains the given enum value.
+ */
+static void
+CheckEnumValueUnused(Oid enumTypeOid, Oid enumValueOid, const char *label)
+{
+	EnumValueSearch search = {0};
+	List	   *relids;
+	List	   *rels = NIL;
+
+	search.enumtypoid = enumTypeOid;
+	search.enumval = enumValueOid;
+	initStringInfo(&search.detail);
+
+	relids = find_enum_containers(&search);
+
+	/* Process relations in a consistent order */
+	list_sort(relids, list_oid_cmp);
+
+	/*
+	 * Lock all the relations before looking at any of them, else the value
+	 * could be moved from one that we still have to scan to one that we have
+	 * already scanned.  ShareLock is sufficient to prevent concurrent data
+	 * changes, and changes of the set of partitions.  It also makes us wait
+	 * for transactions that have uncommitted changes.
+	 */
+	foreach_oid(relid, relids)
+	{
+		char		relkind = get_rel_relkind(relid);
+		Relation	rel;
+
+		/* Other kinds of relations don't have data of their own */
+		if (relkind != RELKIND_RELATION &&
+			relkind != RELKIND_MATVIEW &&
+			relkind != RELKIND_PARTITIONED_TABLE)
+			continue;
+
+		rel = try_relation_open(relid, ShareLock);
+		if (rel == NULL)
+			continue;			/* dropped concurrently, so nothing to do */
+
+		if (RELATION_IS_OTHER_TEMP(rel))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_IN_USE),
+					 errmsg("cannot drop value \"%s\" of type %s while a temporary table of another session uses the type",
+							label, format_type_be(enumTypeOid))));
+
+		rels = lappend(rels, rel);
+	}
+
+	foreach_ptr(RelationData, rel, rels)
+	{
+		if (search.nfound < MAX_REPORTED_ENUM_USES)
+		{
+			if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+				search_partition_bounds(&search, rel);
+			else
+				search_table_data(&search, rel);
+		}
+
+		/* Hold relation lock till commit */
+		relation_close(rel, NoLock);
+	}
+
+	if (search.nfound > 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
+				 errmsg("cannot drop value \"%s\" of type %s because it is still in use",
+						label, format_type_be(enumTypeOid)),
+				 errdetail_internal("%s", search.detail.data),
+				 search.found_missing ?
+				 errhint("Rewriting a table, for example with VACUUM FULL, removes values recorded for older rows.") : 0));
+}
 
 /*
  * checkEnumOwner

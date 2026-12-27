@@ -71,6 +71,7 @@ SecLabelSupportsObjectType(ObjectType objtype)
 		case OBJECT_DEFAULT:
 		case OBJECT_DEFACL:
 		case OBJECT_DOMCONSTRAINT:
+		case OBJECT_ENUM_VALUE:
 		case OBJECT_EXTENSION:
 		case OBJECT_FDW:
 		case OBJECT_FOREIGN_SERVER:

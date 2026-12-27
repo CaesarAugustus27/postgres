@@ -33,6 +33,7 @@
 #include "catalog/pg_conversion.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_default_acl.h"
+#include "catalog/pg_enum.h"
 #include "catalog/pg_event_trigger.h"
 #include "catalog/pg_extension.h"
 #include "catalog/pg_foreign_data_wrapper.h"
@@ -242,6 +243,20 @@ static const ObjectPropertyType ObjectProperty[] =
 		InvalidAttrNumber,
 		InvalidAttrNumber,
 		OBJECT_DEFACL,
+		false
+	},
+	{
+		"enum value",
+		EnumRelationId,
+		EnumOidIndexId,
+		ENUMOID,
+		SYSCACHEID_INVALID,		/* names are only unique within the type */
+		Anum_pg_enum_oid,
+		InvalidAttrNumber,
+		InvalidAttrNumber,
+		InvalidAttrNumber,
+		InvalidAttrNumber,
+		OBJECT_ENUM_VALUE,
 		false
 	},
 	{
@@ -728,6 +743,9 @@ static const struct object_type_map
 		"domain constraint", OBJECT_DOMCONSTRAINT
 	},
 	{
+		"enum value", OBJECT_ENUM_VALUE
+	},
+	{
 		"conversion", OBJECT_CONVERSION
 	},
 	{
@@ -997,6 +1015,20 @@ get_object_address(ObjectType objtype, Node *object,
 					address.objectId = get_domain_constraint_oid(domaddr.objectId,
 																 constrname, missing_ok);
 					address.objectSubId = 0;
+				}
+				break;
+			case OBJECT_ENUM_VALUE:
+				{
+					List	   *objlist = castNode(List, object);
+					ObjectAddress typaddr;
+
+					typaddr = get_object_address_type(OBJECT_TYPE,
+													  linitial_node(TypeName, objlist),
+													  missing_ok);
+					ObjectAddressSet(address, EnumRelationId,
+									 get_enum_value_oid(typaddr.objectId,
+														strVal(lsecond(objlist)),
+														missing_ok));
 				}
 				break;
 			case OBJECT_DATABASE:
@@ -2185,7 +2217,8 @@ pg_get_object_address(PG_FUNCTION_ARGS)
 	 * exceptions.
 	 */
 	if (type == OBJECT_TYPE || type == OBJECT_DOMAIN || type == OBJECT_CAST ||
-		type == OBJECT_TRANSFORM || type == OBJECT_DOMCONSTRAINT)
+		type == OBJECT_TRANSFORM || type == OBJECT_DOMCONSTRAINT ||
+		type == OBJECT_ENUM_VALUE)
 	{
 		Datum	   *arr_elems;
 		bool	   *arr_nulls;
@@ -2281,6 +2314,7 @@ pg_get_object_address(PG_FUNCTION_ARGS)
 			/* fall through to check args length */
 			pg_fallthrough;
 		case OBJECT_DOMCONSTRAINT:
+		case OBJECT_ENUM_VALUE:
 		case OBJECT_CAST:
 		case OBJECT_PUBLICATION_EXCLUDED_REL:
 		case OBJECT_PUBLICATION_REL:
@@ -2371,6 +2405,7 @@ pg_get_object_address(PG_FUNCTION_ARGS)
 			break;
 		case OBJECT_CAST:
 		case OBJECT_DOMCONSTRAINT:
+		case OBJECT_ENUM_VALUE:
 		case OBJECT_TRANSFORM:
 			objnode = (Node *) list_make2(typename, linitial(args));
 			break;
@@ -2603,6 +2638,7 @@ check_object_ownership(Oid roleid, ObjectType objtype, ObjectAddress address,
 		case OBJECT_AMPROC:
 		case OBJECT_DEFAULT:
 		case OBJECT_DEFACL:
+		case OBJECT_ENUM_VALUE:
 		case OBJECT_PUBLICATION_EXCLUDED_REL:
 		case OBJECT_PUBLICATION_NAMESPACE:
 		case OBJECT_PUBLICATION_REL:
@@ -3119,6 +3155,31 @@ getObjectDescription(const ObjectAddress *object, bool missing_ok)
 				}
 
 				ReleaseSysCache(conTup);
+				break;
+			}
+
+		case EnumRelationId:
+			{
+				HeapTuple	enumTup;
+				Form_pg_enum en;
+
+				enumTup = SearchSysCache1(ENUMOID,
+										  ObjectIdGetDatum(object->objectId));
+				if (!HeapTupleIsValid(enumTup))
+				{
+					if (!missing_ok)
+						elog(ERROR, "cache lookup failed for enum value %u",
+							 object->objectId);
+					break;
+				}
+				en = (Form_pg_enum) GETSTRUCT(enumTup);
+
+				/* translator: first %s is an enum label, second is a type */
+				appendStringInfo(&buffer, _("value \"%s\" of type %s"),
+								 NameStr(en->enumlabel),
+								 format_type_extended(en->enumtypid, -1,
+													  FORMAT_TYPE_ALLOW_INVALID));
+				ReleaseSysCache(enumTup);
 				break;
 			}
 
@@ -4594,6 +4655,10 @@ getObjectTypeDescription(const ObjectAddress *object, bool missing_ok)
 										 missing_ok);
 			break;
 
+		case EnumRelationId:
+			appendStringInfoString(&buffer, "enum value");
+			break;
+
 		case ConversionRelationId:
 			appendStringInfoString(&buffer, "conversion");
 			break;
@@ -5132,6 +5197,35 @@ getObjectIdentityParts(const ObjectAddress *object,
 				}
 
 				ReleaseSysCache(conTup);
+				break;
+			}
+
+		case EnumRelationId:
+			{
+				HeapTuple	enumTup;
+				Form_pg_enum en;
+				ObjectAddress typeobj;
+
+				enumTup = SearchSysCache1(ENUMOID,
+										  ObjectIdGetDatum(object->objectId));
+				if (!HeapTupleIsValid(enumTup))
+				{
+					if (!missing_ok)
+						elog(ERROR, "cache lookup failed for enum value %u",
+							 object->objectId);
+					break;
+				}
+				en = (Form_pg_enum) GETSTRUCT(enumTup);
+
+				ObjectAddressSet(typeobj, TypeRelationId, en->enumtypid);
+				appendStringInfo(&buffer, "%s of %s",
+								 quote_literal_cstr(NameStr(en->enumlabel)),
+								 getObjectIdentityParts(&typeobj, objname,
+														objargs, false));
+
+				if (objname)
+					*objargs = lappend(*objargs, pstrdup(NameStr(en->enumlabel)));
+				ReleaseSysCache(enumTup);
 				break;
 			}
 

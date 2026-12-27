@@ -2633,6 +2633,57 @@ my %tests = (
 		like => { binary_upgrade => 1, },
 	},
 
+	'CREATE TYPE dump_test.legion_rank AS ENUM' => {
+		create_order => 37,
+		create_sql => 'CREATE TYPE dump_test.legion_rank
+					   AS ENUM ( \'miles\', \'optio\', \'centurio\', \'tribunus\' );
+					   ALTER TYPE dump_test.legion_rank DROP VALUE \'optio\';
+					   ALTER TYPE dump_test.legion_rank DISABLE VALUE \'tribunus\';',
+		regexp => qr/^
+			\QCREATE TYPE dump_test.legion_rank AS ENUM (\E
+			\n\s+'miles',
+			\n\s+'centurio',
+			\n\s+'tribunus'
+			\n\);/xm,
+		like =>
+		  { %full_runs, %dump_test_schema_runs, section_pre_data => 1, },
+		unlike => {
+			binary_upgrade => 1,
+			exclude_dump_test_schema => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
+	'CREATE TYPE dump_test.legion_rank AS ENUM pg_upgrade' => {
+		regexp => qr/^
+			\QCREATE TYPE dump_test.legion_rank AS ENUM (\E
+			\n\);.*^
+			\QALTER TYPE dump_test.legion_rank ADD VALUE 'miles';\E
+			\n.*^
+			\QALTER TYPE dump_test.legion_rank ADD VALUE '........pg.dropped.\E\d+\Q........';\E
+			\n\QUPDATE pg_catalog.pg_enum\E
+			\n\QSET enumstatus = 'x', enumoldlabel = 'optio'\E
+			\n\QWHERE oid = \E'\d+'::pg_catalog.oid;
+			\n.*^
+			\QALTER TYPE dump_test.legion_rank ADD VALUE 'centurio';\E
+			\n/xms,
+		like => { binary_upgrade => 1, },
+	},
+
+	# This has to come after everything that could contain the value
+	'ALTER TYPE dump_test.legion_rank DISABLE VALUE' => {
+		regexp => qr/^
+			\QALTER TYPE dump_test.legion_rank DISABLE VALUE 'tribunus';\E
+			\n(?:(?!^(?:CREATE|INSERT|COPY|REFRESH)\ ).)*
+			^--\ PostgreSQL\ database\ dump\ complete$/xms,
+		like =>
+		  { %full_runs, %dump_test_schema_runs, section_post_data => 1, },
+		unlike => {
+			exclude_dump_test_schema => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
 	'CREATE TYPE dump_test.rowtype_type' => {
 		create_order => 38,
 		create_sql => '

@@ -30,6 +30,8 @@ ALTER TYPE <replaceable class="parameter">name</replaceable> RENAME ATTRIBUTE <r
 ALTER TYPE <replaceable class="parameter">name</replaceable> <replaceable class="parameter">action</replaceable> [, ... ]
 ALTER TYPE <replaceable class="parameter">name</replaceable> ADD VALUE [ IF NOT EXISTS ] <replaceable class="parameter">new_enum_value</replaceable> [ { BEFORE | AFTER } <replaceable class="parameter">neighbor_enum_value</replaceable> ]
 ALTER TYPE <replaceable class="parameter">name</replaceable> RENAME VALUE <replaceable class="parameter">existing_enum_value</replaceable> TO <replaceable class="parameter">new_enum_value</replaceable>
+ALTER TYPE <replaceable class="parameter">name</replaceable> { ENABLE | DISABLE } VALUE <replaceable class="parameter">existing_enum_value</replaceable>
+ALTER TYPE <replaceable class="parameter">name</replaceable> DROP VALUE <replaceable class="parameter">existing_enum_value</replaceable> [ CASCADE | RESTRICT ]
 ALTER TYPE <replaceable class="parameter">name</replaceable> SET ( <replaceable class="parameter">property</replaceable> = <replaceable class="parameter">value</replaceable> [, ... ] )
 
 <phrase>where <replaceable class="parameter">action</replaceable> is one of:</phrase>
@@ -142,6 +144,65 @@ ALTER TYPE <replaceable class="parameter">name</replaceable> SET ( <replaceable 
       The value's place in the enum's ordering is not affected.
       An error will occur if the specified value is not present or the new
       name is already present.
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry>
+    <term><literal>ENABLE VALUE</literal></term>
+    <term><literal>DISABLE VALUE</literal></term>
+    <listitem>
+     <para>
+      These forms enable or disable a value of an enum type.  A disabled value
+      is no longer accepted as input for the type, and the <link
+      linkend="functions-enum">enum support functions</link> don't list it.
+      Existing rows that contain the value are not affected; they can still be
+      read, compared and, with the restriction described below, updated.
+      Expressions that already contain the value, such as column defaults and
+      views, also continue to work.  Consequently, the value can still get into
+      new rows, either from a column default or by copying it from an existing
+      row, as in <command>INSERT ... SELECT</command>.
+     </para>
+     <para>
+      Since a literal of a disabled value is not accepted anywhere, not even in
+      a <literal>WHERE</literal> clause, search for such rows by comparing the
+      text form, as in <literal>WHERE <replaceable>column</replaceable>::text =
+      'orange'</literal>.
+     </para>
+     <para>
+      The same applies to query parameters of the enum type and to
+      <command>COPY FROM</command>.  In particular, an update that writes back
+      all columns of a row, as issued by many client libraries, fails if the row
+      contains a disabled value, even if that column doesn't change.  Likewise,
+      a data-only dump containing such rows cannot be loaded while the value is
+      disabled.
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry>
+    <term><literal>DROP VALUE [ CASCADE | RESTRICT ]</literal></term>
+    <listitem>
+     <para>
+      This form removes a value from an enum type.  All tables and materialized
+      views with columns that could contain the value are scanned, including
+      columns of array, composite, range and domain types based on the enum
+      type.  If the value is found, or a partition bound uses it, an error
+      listing the places will occur.  Rows are never changed or removed by this
+      command.
+     </para>
+     <para>
+      If the value is used in an expression that is part of another object, such
+      as a column default, a constraint or a view, dropping it is refused
+      unless <literal>CASCADE</literal> is specified, which drops those objects,
+      and in turn all objects that depend on them (see <xref
+      linkend="ddl-depend"/>).
+     </para>
+     <para>
+      Afterwards, a value with the same name can be added again, possibly in
+      another sort position.  That is a new value, which has nothing to do with
+      the dropped one.  Before relying on this, see the notes below about rows
+      that could still contain the dropped value.
      </para>
     </listitem>
    </varlistentry>
@@ -353,7 +414,8 @@ ALTER TYPE <replaceable class="parameter">name</replaceable> SET ( <replaceable 
       <term><replaceable class="parameter">existing_enum_value</replaceable></term>
       <listitem>
        <para>
-        The existing enum value that should be renamed.
+        The existing enum value that should be renamed, enabled, disabled or
+        dropped.
         Like all enum literals, it needs to be quoted.
        </para>
       </listitem>
@@ -374,7 +436,9 @@ ALTER TYPE <replaceable class="parameter">name</replaceable> SET ( <replaceable 
       <listitem>
        <para>
         Automatically propagate the operation to typed tables of the
-        type being altered, and their descendants.
+        type being altered, and their descendants.  For <literal>DROP
+        VALUE</literal>, automatically drop objects that depend on the enum
+        value.
        </para>
       </listitem>
      </varlistentry>
@@ -384,7 +448,8 @@ ALTER TYPE <replaceable class="parameter">name</replaceable> SET ( <replaceable 
       <listitem>
        <para>
         Refuse the operation if the type being altered is the type of a
-        typed table.  This is the default.
+        typed table, or for <literal>DROP VALUE</literal>, if any objects
+        depend on the enum value.  This is the default.
        </para>
       </listitem>
      </varlistentry>
@@ -413,6 +478,52 @@ ALTER TYPE <replaceable class="parameter">name</replaceable> SET ( <replaceable 
    usually insignificant; but if it matters, optimal performance can be
    regained by dropping and recreating the enum type, or by dumping and
    restoring the database.
+  </para>
+
+  <para>
+   <command>ALTER TYPE ... DROP VALUE</command> acquires a
+   <literal>SHARE</literal> lock on all tables it has to scan, and holds the
+   locks until the end of the transaction.  Hence, the tables can be read but
+   not modified meanwhile.
+  </para>
+
+  <para>
+   Although <command>ALTER TYPE ... DROP VALUE</command> verifies that the value
+   is not in use, this check is not bulletproof, because a transaction that
+   obtained the value earlier could store it in a table after the check.  If
+   there is a hazard of that, the way to proceed is to change column defaults
+   and other expressions that use the value, disable the value using
+   <command>ALTER TYPE ... DISABLE VALUE</command>, commit these commands,
+   remove the value from all rows, wait until all transactions started before
+   that have finished, and then drop the value.
+  </para>
+
+  <para>
+   If a row containing a dropped value exists nonetheless, it is still shown
+   with the old name of the value, but restoring a dump of the table will fail,
+   since the type doesn't have such a value.  If a value with the same name has
+   been added again, the two look the same, but they are not equal: a search for
+   the new value doesn't find the old one, and a unique index accepts both.  In
+   this case a dump can be restored, unless a unique index prevents it, and the
+   two values silently become one.  To find rows that contain a dropped value,
+   use a condition such as <literal><replaceable>column</replaceable> &lt;&gt;
+   ALL (enum_range(NULL::<replaceable>name</replaceable>))</literal>, which is
+   true for all values that are dropped or disabled.
+  </para>
+
+  <para>
+   The value is not found in places where its use is not apparent to the
+   database system.  This includes function bodies that are written as string
+   constants, and data of types that store values of other types in a format of
+   their own.
+  </para>
+
+  <para>
+   Statistics gathered by <link
+   linkend="sql-analyze"><command>ANALYZE</command></link> can contain a value
+   that was dropped since.  <xref linkend="app-pgdump"/> and <xref
+   linkend="pgupgrade"/> cannot transfer such statistics, so it's advisable to
+   run <command>ANALYZE</command> on the tables that used to contain the value.
   </para>
  </refsect1>
 
@@ -460,6 +571,15 @@ ALTER TYPE colors ADD VALUE 'orange' AFTER 'red';
    To rename an enum value:
 <programlisting>
 ALTER TYPE colors RENAME VALUE 'purple' TO 'mauve';
+</programlisting>
+  </para>
+
+  <para>
+   To remove an enum value that is still used by a table:
+<programlisting>
+ALTER TYPE colors DISABLE VALUE 'orange';
+UPDATE paints SET color = 'red' WHERE color::text = 'orange';
+ALTER TYPE colors DROP VALUE 'orange';
 </programlisting>
   </para>
 

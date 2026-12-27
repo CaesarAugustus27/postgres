@@ -28,6 +28,7 @@
 #include "parser/parse_relation.h"
 #include "rewrite/rewriteManip.h"
 #include "tcop/utility.h"
+#include "utils/enum.h"
 #include "utils/syscache.h"
 
 
@@ -2177,6 +2178,22 @@ fix_expr_common(PlannerInfo *root, Node *node)
 			root->glob->relationOids =
 				lappend_oid(root->glob->relationOids,
 							DatumGetObjectId(con->constvalue));
+
+		/*
+		 * Enum values can be disabled or dropped, so a plan containing one
+		 * depends on the enum type.  We don't look into the constant to see
+		 * which enum values it really contains.  (Among other reasons, a
+		 * composite value could be outdated, which shouldn't cause a failure
+		 * unless the query makes use of its fields.)
+		 */
+		if (!con->constisnull && con->consttype >= FirstUnpinnedObjectId)
+		{
+			List	   *enumtypes = get_contained_enum_types(con->consttype);
+
+			foreach_oid(enumtype, enumtypes)
+				record_plan_type_dependency(root, enumtype);
+			list_free(enumtypes);
+		}
 	}
 	else if (IsA(node, GroupingFunc))
 	{
@@ -3693,20 +3710,20 @@ record_plan_function_dependency(PlannerInfo *root, Oid funcid)
  * record_plan_type_dependency
  *		Mark the current plan as depending on a particular type.
  *
- * This is exported so that eval_const_expressions can record a
- * dependency on a domain that it's removed a CoerceToDomain node for.
+ * We use this for enum types that the plan contains constants of.  It's
+ * exported so that eval_const_expressions can record a dependency on a
+ * domain that it's removed a CoerceToDomain node for.
  *
  * We don't currently need to record dependencies on domains that the
  * plan contains CoerceToDomain nodes for, though that might change in
- * future.  Hence, this isn't actually called in this module, though
- * someday fix_expr_common might call it.
+ * future.
  */
 void
 record_plan_type_dependency(PlannerInfo *root, Oid typid)
 {
 	/*
 	 * As in record_plan_function_dependency, ignore the possibility that
-	 * someone would change a built-in domain.
+	 * someone would change a built-in type.
 	 */
 	if (typid >= (Oid) FirstUnpinnedObjectId)
 	{

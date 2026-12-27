@@ -97,7 +97,7 @@ BEGIN
         ('materialized view'), ('foreign table'),
         ('table column'), ('foreign table column'),
         ('aggregate'), ('function'), ('procedure'), ('type'), ('cast'),
-        ('table constraint'), ('domain constraint'), ('conversion'), ('default value'),
+        ('table constraint'), ('domain constraint'), ('enum value'), ('conversion'), ('default value'),
         ('operator'), ('operator class'), ('operator family'), ('rule'), ('trigger'),
         ('text search parser'), ('text search dictionary'),
         ('text search template'), ('text search configuration'),
@@ -181,6 +181,7 @@ WITH objects (type, name, args) AS (VALUES
     ('collation', '{default}', '{}'),
     ('table constraint', '{addr_nsp, gentable, a_chk}', '{}'),
     ('domain constraint', '{addr_nsp.gendomain}', '{domconstr}'),
+    ('enum value', '{addr_nsp.genenum}', '{two}'),
     ('conversion', '{pg_catalog, koi8_r_to_utf8}', '{}'),
     ('default value', '{addr_nsp, gentable, b}', '{}'),
     ('language', '{plpgsql}', '{}'),
@@ -270,6 +271,7 @@ WITH objects (classid, objid, objsubid) AS (VALUES
     ('pg_cast'::regclass, 0, 0), -- no cast
     ('pg_collation'::regclass, 0, 0), -- no collation
     ('pg_constraint'::regclass, 0, 0), -- no constraint
+    ('pg_enum'::regclass, 0, 0), -- no enum value
     ('pg_conversion'::regclass, 0, 0), -- no conversion
     ('pg_attrdef'::regclass, 0, 0), -- no default attribute
     ('pg_language'::regclass, 0, 0), -- no language

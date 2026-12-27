@@ -2382,6 +2382,7 @@ typedef enum ObjectType
 	OBJECT_DEFACL,
 	OBJECT_DOMAIN,
 	OBJECT_DOMCONSTRAINT,
+	OBJECT_ENUM_VALUE,
 	OBJECT_EVENT_TRIGGER,
 	OBJECT_EXTENSION,
 	OBJECT_FDW,
@@ -3898,15 +3899,27 @@ typedef struct CreateRangeStmt
  *		Alter Type Statement, enum types
  * ----------------------
  */
+typedef enum AlterEnumKind
+{
+	ALTER_ENUM_ADD_VALUE,
+	ALTER_ENUM_RENAME_VALUE,
+	ALTER_ENUM_ENABLE_VALUE,
+	ALTER_ENUM_DISABLE_VALUE,
+	ALTER_ENUM_DROP_VALUE,
+} AlterEnumKind;
+
 typedef struct AlterEnumStmt
 {
 	NodeTag		type;
+	AlterEnumKind kind;			/* which form of the command is it? */
 	List	   *typeName;		/* qualified name (list of String) */
-	char	   *oldVal;			/* old enum value's name, if renaming */
-	char	   *newVal;			/* new enum value's name */
+	char	   *oldVal;			/* existing enum value's name, unless adding */
+	char	   *newVal;			/* new enum value's name, if adding or
+								 * renaming */
 	char	   *newValNeighbor; /* neighboring enum value, if specified */
 	bool		newValIsAfter;	/* place new enum value after neighbor? */
 	bool		skipIfNewValExists; /* no error if new already exists? */
+	DropBehavior behavior;		/* RESTRICT or CASCADE, if dropping */
 } AlterEnumStmt;
 
 /* ----------------------

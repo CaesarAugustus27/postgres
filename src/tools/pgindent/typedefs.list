@@ -78,6 +78,7 @@ AlterDatabaseStmt
 AlterDefaultPrivilegesStmt
 AlterDomainStmt
 AlterDomainType
+AlterEnumKind
 AlterEnumStmt
 AlterEventTrigStmt
 AlterExtensionContentsStmt
@@ -748,7 +749,9 @@ EndLOPtrType
 EndLOsPtrType
 EndOfWalRecoveryInfo
 EndSampleScan_function
+EnumDisableInfo
 EnumItem
+EnumValueSearch
 EolType
 EphemeralNameRelationType
 EphemeralNamedRelation
@@ -3765,6 +3768,7 @@ ec_member_foreign_arg
 ec_member_matches_arg
 element_type
 emit_log_hook_type
+enum_value_callback
 eval_const_expressions_context
 exec_thread_arg
 execution_state

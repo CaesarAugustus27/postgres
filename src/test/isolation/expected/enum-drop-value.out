@@ -1,0 +1,109 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1b s1ins s2drop s1c
+step s1b: BEGIN;
+step s1ins: INSERT INTO legionaries VALUES ('Marcus', 'optio');
+step s2drop: ALTER TYPE legion_rank DROP VALUE 'optio'; <waiting ...>
+step s1c: COMMIT;
+step s2drop: <... completed>
+ERROR:  cannot drop value "optio" of type legion_rank because it is still in use
+
+starting permutation: s1b s1ins s2drop s1r
+step s1b: BEGIN;
+step s1ins: INSERT INTO legionaries VALUES ('Marcus', 'optio');
+step s2drop: ALTER TYPE legion_rank DROP VALUE 'optio'; <waiting ...>
+step s1r: ROLLBACK;
+step s2drop: <... completed>
+
+starting permutation: s1b s1create s2drop s1c
+step s1b: BEGIN;
+step s1create: CREATE TABLE recruits (r) AS SELECT ARRAY['miles', 'optio']::legion_rank[];
+step s2drop: ALTER TYPE legion_rank DROP VALUE 'optio'; <waiting ...>
+step s1c: COMMIT;
+step s2drop: <... completed>
+ERROR:  cannot drop value "optio" of type legion_rank because it is still in use
+
+starting permutation: s1b s1view s2drop s1c
+step s1b: BEGIN;
+step s1view: CREATE VIEW optiones AS SELECT * FROM legionaries WHERE r = 'optio';
+step s2drop: ALTER TYPE legion_rank DROP VALUE 'optio'; <waiting ...>
+step s1c: COMMIT;
+step s2drop: <... completed>
+ERROR:  cannot drop value "optio" of type legion_rank because other objects depend on it
+
+starting permutation: s2b s2drop s1view s2c
+step s2b: BEGIN;
+step s2drop: ALTER TYPE legion_rank DROP VALUE 'optio';
+step s1view: CREATE VIEW optiones AS SELECT * FROM legionaries WHERE r = 'optio'; <waiting ...>
+step s2c: COMMIT;
+step s1view: <... completed>
+ERROR:  referenced enum value was concurrently dropped
+
+starting permutation: s2b s2drop s1ins s2c
+step s2b: BEGIN;
+step s2drop: ALTER TYPE legion_rank DROP VALUE 'optio';
+step s1ins: INSERT INTO legionaries VALUES ('Marcus', 'optio'); <waiting ...>
+step s2c: COMMIT;
+step s1ins: <... completed>
+ERROR:  invalid input value for enum legion_rank: "optio"
+
+starting permutation: s1prep s1exec s2del s2b s2drop s1exec s2c s1sel
+step s1prep: PREPARE p AS INSERT INTO legionaries VALUES ('Titus', 'optio');
+step s1exec: EXECUTE p;
+step s2del: DELETE FROM legionaries WHERE r::text = 'optio';
+step s2b: BEGIN;
+step s2drop: ALTER TYPE legion_rank DROP VALUE 'optio';
+step s1exec: EXECUTE p; <waiting ...>
+step s2c: COMMIT;
+step s1exec: <... completed>
+ERROR:  invalid input value for enum legion_rank: "optio"
+step s1sel: SELECT * FROM legionaries ORDER BY name;
+name  |r       
+------+--------
+Gaius |miles   
+Lucius|centurio
+(2 rows)
+
+
+starting permutation: s1prep s2disable s1exec
+step s1prep: PREPARE p AS INSERT INTO legionaries VALUES ('Titus', 'optio');
+step s2disable: ALTER TYPE legion_rank DISABLE VALUE 'optio';
+step s1exec: EXECUTE p;
+ERROR:  value "optio" of enum legion_rank is disabled
+
+starting permutation: s1ins s1brr s1sel s2del s2drop s1sel s1c s1sel
+step s1ins: INSERT INTO legionaries VALUES ('Marcus', 'optio');
+step s1brr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s1sel: SELECT * FROM legionaries ORDER BY name;
+name  |r       
+------+--------
+Gaius |miles   
+Lucius|centurio
+Marcus|optio   
+(3 rows)
+
+step s2del: DELETE FROM legionaries WHERE r::text = 'optio';
+step s2drop: ALTER TYPE legion_rank DROP VALUE 'optio';
+step s1sel: SELECT * FROM legionaries ORDER BY name;
+name  |r       
+------+--------
+Gaius |miles   
+Lucius|centurio
+Marcus|optio   
+(3 rows)
+
+step s1c: COMMIT;
+step s1sel: SELECT * FROM legionaries ORDER BY name;
+name  |r       
+------+--------
+Gaius |miles   
+Lucius|centurio
+(2 rows)
+
+
+starting permutation: s1temp s2drop s1droptemp s2drop
+step s1temp: CREATE TEMP TABLE backup AS SELECT 'optio'::legion_rank AS r;
+step s2drop: ALTER TYPE legion_rank DROP VALUE 'optio';
+ERROR:  cannot drop value "optio" of type legion_rank while a temporary table of another session uses the type
+step s1droptemp: DROP TABLE backup;
+step s2drop: ALTER TYPE legion_rank DROP VALUE 'optio';

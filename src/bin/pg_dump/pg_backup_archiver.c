@@ -750,12 +750,14 @@ RestoreArchive(Archive *AHX)
 	else
 	{
 		/*
-		 * In serial mode, process everything in three phases: normal items,
-		 * then ACLs, then post-ACL items.  We might be able to skip one or
-		 * both extra phases in some cases, eg data-only restores.
+		 * In serial mode, process everything in four phases: normal items,
+		 * then ACLs, then post-ACL items, then disabling of enum values.  We
+		 * might be able to skip some or all of the extra phases in some
+		 * cases, eg data-only restores.
 		 */
 		bool		haveACL = false;
 		bool		havePostACL = false;
+		bool		haveEnumDisable = false;
 
 		for (te = AH->toc->next; te != AH->toc; te = te->next)
 		{
@@ -772,6 +774,9 @@ RestoreArchive(Archive *AHX)
 					break;
 				case RESTORE_PASS_POST_ACL:
 					havePostACL = true;
+					break;
+				case RESTORE_PASS_ENUM_DISABLE:
+					haveEnumDisable = true;
 					break;
 			}
 		}
@@ -792,6 +797,16 @@ RestoreArchive(Archive *AHX)
 			{
 				if ((te->reqs & (REQ_SCHEMA | REQ_DATA | REQ_STATS)) != 0 &&
 					_tocEntryRestorePass(te) == RESTORE_PASS_POST_ACL)
+					(void) restore_toc_entry(AH, te, false);
+			}
+		}
+
+		if (haveEnumDisable)
+		{
+			for (te = AH->toc->next; te != AH->toc; te = te->next)
+			{
+				if ((te->reqs & (REQ_SCHEMA | REQ_DATA | REQ_STATS)) != 0 &&
+					_tocEntryRestorePass(te) == RESTORE_PASS_ENUM_DISABLE)
 					(void) restore_toc_entry(AH, te, false);
 			}
 		}
@@ -3392,6 +3407,8 @@ _tocEntryRestorePass(TocEntry *te)
 	if (strcmp(te->desc, "EVENT TRIGGER") == 0 ||
 		strcmp(te->desc, "MATERIALIZED VIEW DATA") == 0)
 		return RESTORE_PASS_POST_ACL;
+	if (strcmp(te->desc, "DISABLED ENUM VALUES") == 0)
+		return RESTORE_PASS_ENUM_DISABLE;
 
 	/*
 	 * Comments and security labels need to be emitted in the same pass as

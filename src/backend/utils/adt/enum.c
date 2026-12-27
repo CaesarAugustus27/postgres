@@ -16,12 +16,18 @@
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
+#include "access/transam.h"
 #include "catalog/pg_enum.h"
+#include "catalog/pg_type.h"
 #include "libpq/pqformat.h"
+#include "miscadmin.h"
 #include "storage/procarray.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/enum.h"
 #include "utils/fmgroids.h"
+#include "utils/multirangetypes.h"
+#include "utils/rangetypes.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
@@ -103,20 +109,22 @@ check_safe_enum_use(HeapTuple enumval_tup)
 }
 
 
-/* Basic I/O support */
-
-Datum
-enum_in(PG_FUNCTION_ARGS)
+/*
+ * Find the enum value with the given label, for use by the input functions.
+ *
+ * Input errors are reported to escontext if that's an ErrorSaveContext, and
+ * then the result is InvalidOid.
+ */
+static Oid
+enum_label_to_oid(Oid enumtypoid, const char *name, Node *escontext)
 {
-	char	   *name = PG_GETARG_CSTRING(0);
-	Oid			enumtypoid = PG_GETARG_OID(1);
-	Node	   *escontext = fcinfo->context;
-	Oid			enumoid;
 	HeapTuple	tup;
+	Form_pg_enum en;
+	Oid			enumoid;
 
 	/* must check length to prevent Assert failure within SearchSysCache */
 	if (strlen(name) >= NAMEDATALEN)
-		ereturn(escontext, (Datum) 0,
+		ereturn(escontext, InvalidOid,
 				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
 				 errmsg("invalid input value for enum %s: \"%s\"",
 						format_type_be(enumtypoid),
@@ -126,11 +134,34 @@ enum_in(PG_FUNCTION_ARGS)
 						  ObjectIdGetDatum(enumtypoid),
 						  CStringGetDatum(name));
 	if (!HeapTupleIsValid(tup))
-		ereturn(escontext, (Datum) 0,
+		ereturn(escontext, InvalidOid,
 				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
 				 errmsg("invalid input value for enum %s: \"%s\"",
 						format_type_be(enumtypoid),
 						name)));
+	en = (Form_pg_enum) GETSTRUCT(tup);
+
+	/* The label of a dropped value is just a placeholder, don't accept it */
+	if (en->enumstatus == ENUMSTATUS_DROPPED)
+	{
+		ReleaseSysCache(tup);
+		ereturn(escontext, InvalidOid,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("invalid input value for enum %s: \"%s\"",
+						format_type_be(enumtypoid),
+						name)));
+	}
+
+	if (en->enumstatus == ENUMSTATUS_DISABLED)
+	{
+		ReleaseSysCache(tup);
+		ereturn(escontext, InvalidOid,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("value \"%s\" of enum %s is disabled",
+						name,
+						format_type_be(enumtypoid)),
+				 errhint("To find existing uses of the value, compare its text form instead.")));
+	}
 
 	/*
 	 * Check it's safe to use in SQL.  Perhaps we should take the trouble to
@@ -144,17 +175,21 @@ enum_in(PG_FUNCTION_ARGS)
 	 * This comes from pg_enum.oid and stores system oids in user tables. This
 	 * oid must be preserved by binary upgrades.
 	 */
-	enumoid = ((Form_pg_enum) GETSTRUCT(tup))->oid;
+	enumoid = en->oid;
 
 	ReleaseSysCache(tup);
 
-	PG_RETURN_OID(enumoid);
+	return enumoid;
 }
 
-Datum
-enum_out(PG_FUNCTION_ARGS)
+/*
+ * Get the label of an enum value, for use by the output functions.
+ *
+ * The result is palloc'd.
+ */
+static char *
+enum_oid_to_label(Oid enumval)
 {
-	Oid			enumval = PG_GETARG_OID(0);
 	char	   *result;
 	HeapTuple	tup;
 	Form_pg_enum en;
@@ -167,11 +202,45 @@ enum_out(PG_FUNCTION_ARGS)
 						enumval)));
 	en = (Form_pg_enum) GETSTRUCT(tup);
 
-	result = pstrdup(NameStr(en->enumlabel));
+	/*
+	 * A query using an old snapshot can still see rows containing a value
+	 * that has been dropped since.  Show the label the value had then.
+	 */
+	if (en->enumstatus == ENUMSTATUS_DROPPED)
+	{
+		Datum		oldlabel;
+
+		oldlabel = SysCacheGetAttrNotNull(ENUMOID, tup,
+										  Anum_pg_enum_enumoldlabel);
+		result = pstrdup(NameStr(*DatumGetName(oldlabel)));
+	}
+	else
+		result = pstrdup(NameStr(en->enumlabel));
 
 	ReleaseSysCache(tup);
 
-	PG_RETURN_CSTRING(result);
+	return result;
+}
+
+
+/* Basic I/O support */
+
+Datum
+enum_in(PG_FUNCTION_ARGS)
+{
+	char	   *name = PG_GETARG_CSTRING(0);
+	Oid			enumtypoid = PG_GETARG_OID(1);
+	Node	   *escontext = fcinfo->context;
+
+	PG_RETURN_OID(enum_label_to_oid(enumtypoid, name, escontext));
+}
+
+Datum
+enum_out(PG_FUNCTION_ARGS)
+{
+	Oid			enumval = PG_GETARG_OID(0);
+
+	PG_RETURN_CSTRING(enum_oid_to_label(enumval));
 }
 
 /* Binary I/O support */
@@ -181,36 +250,12 @@ enum_recv(PG_FUNCTION_ARGS)
 	StringInfo	buf = (StringInfo) PG_GETARG_POINTER(0);
 	Oid			enumtypoid = PG_GETARG_OID(1);
 	Oid			enumoid;
-	HeapTuple	tup;
 	char	   *name;
 	int			nbytes;
 
 	name = pq_getmsgtext(buf, buf->len - buf->cursor, &nbytes);
 
-	/* must check length to prevent Assert failure within SearchSysCache */
-	if (strlen(name) >= NAMEDATALEN)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
-				 errmsg("invalid input value for enum %s: \"%s\"",
-						format_type_be(enumtypoid),
-						name)));
-
-	tup = SearchSysCache2(ENUMTYPOIDNAME,
-						  ObjectIdGetDatum(enumtypoid),
-						  CStringGetDatum(name));
-	if (!HeapTupleIsValid(tup))
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
-				 errmsg("invalid input value for enum %s: \"%s\"",
-						format_type_be(enumtypoid),
-						name)));
-
-	/* check it's safe to use in SQL */
-	check_safe_enum_use(tup);
-
-	enumoid = ((Form_pg_enum) GETSTRUCT(tup))->oid;
-
-	ReleaseSysCache(tup);
+	enumoid = enum_label_to_oid(enumtypoid, name, NULL);
 
 	pfree(name);
 
@@ -222,21 +267,14 @@ enum_send(PG_FUNCTION_ARGS)
 {
 	Oid			enumval = PG_GETARG_OID(0);
 	StringInfoData buf;
-	HeapTuple	tup;
-	Form_pg_enum en;
+	char	   *label;
 
-	tup = SearchSysCache1(ENUMOID, ObjectIdGetDatum(enumval));
-	if (!HeapTupleIsValid(tup))
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-				 errmsg("invalid internal value for enum: %u",
-						enumval)));
-	en = (Form_pg_enum) GETSTRUCT(tup);
+	label = enum_oid_to_label(enumval);
 
 	pq_begintypsend(&buf);
-	pq_sendtext(&buf, NameStr(en->enumlabel), strlen(NameStr(en->enumlabel)));
+	pq_sendtext(&buf, label, strlen(label));
 
-	ReleaseSysCache(tup);
+	pfree(label);
 
 	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
 }
@@ -399,9 +437,10 @@ enum_endpoint(Oid enumtypoid, ScanDirection direction)
 	Oid			minmax;
 
 	/*
-	 * Find the first/last enum member using pg_enum_typid_sortorder_index.
-	 * Note we must not use the syscache.  See comments for RenumberEnumType
-	 * in catalog/pg_enum.c for more info.
+	 * Find the first/last enum member using pg_enum_typid_sortorder_index,
+	 * ignoring values that are disabled or dropped.  Note we must not use the
+	 * syscache.  See comments for RenumberEnumType in catalog/pg_enum.c for
+	 * more info.
 	 */
 	ScanKeyInit(&skey,
 				Anum_pg_enum_enumtypid,
@@ -413,7 +452,12 @@ enum_endpoint(Oid enumtypoid, ScanDirection direction)
 	enum_scan = systable_beginscan_ordered(enum_rel, enum_idx, NULL,
 										   1, &skey);
 
-	enum_tuple = systable_getnext_ordered(enum_scan, direction);
+	do
+	{
+		enum_tuple = systable_getnext_ordered(enum_scan, direction);
+	} while (HeapTupleIsValid(enum_tuple) &&
+			 ((Form_pg_enum) GETSTRUCT(enum_tuple))->enumstatus != ENUMSTATUS_ENABLED);
+
 	if (HeapTupleIsValid(enum_tuple))
 	{
 		/* check it's safe to use in SQL */
@@ -422,7 +466,7 @@ enum_endpoint(Oid enumtypoid, ScanDirection direction)
 	}
 	else
 	{
-		/* should only happen with an empty enum */
+		/* should only happen with an enum that has no enabled values */
 		minmax = InvalidOid;
 	}
 
@@ -578,12 +622,17 @@ enum_range_internal(Oid enumtypoid, Oid lower, Oid upper)
 
 	while (HeapTupleIsValid(enum_tuple = systable_getnext_ordered(enum_scan, ForwardScanDirection)))
 	{
-		Oid			enum_oid = ((Form_pg_enum) GETSTRUCT(enum_tuple))->oid;
+		Form_pg_enum en = (Form_pg_enum) GETSTRUCT(enum_tuple);
+		Oid			enum_oid = en->oid;
 
 		if (!left_found && lower == enum_oid)
 			left_found = true;
 
-		if (left_found)
+		/*
+		 * Leave out disabled and dropped values.  Note that a disabled value
+		 * can still be one of the bounds.
+		 */
+		if (left_found && en->enumstatus == ENUMSTATUS_ENABLED)
 		{
 			/* check it's safe to use in SQL */
 			check_safe_enum_use(enum_tuple);
@@ -611,6 +660,234 @@ enum_range_internal(Oid enumtypoid, Oid lower, Oid upper)
 							 sizeof(Oid), true, TYPALIGN_INT);
 
 	pfree(elems);
+
+	return result;
+}
+
+/*
+ * Recursive guts of get_contained_enum_types
+ */
+static void
+add_contained_enum_types(Oid typid, List **enumtypes)
+{
+	TypeCacheEntry *typcache;
+
+	/* since this function recurses, it could be driven to stack overflow */
+	check_stack_depth();
+
+	/* Built-in types can't contain enums; no need to look at them closer */
+	if (typid < FirstUnpinnedObjectId)
+		return;
+
+	typcache = lookup_type_cache(typid,
+								 TYPECACHE_RANGE_INFO |
+								 TYPECACHE_MULTIRANGE_INFO |
+								 TYPECACHE_DOMAIN_BASE_INFO);
+
+	switch (typcache->typtype)
+	{
+		case TYPTYPE_ENUM:
+			*enumtypes = list_append_unique_oid(*enumtypes, typid);
+			break;
+
+		case TYPTYPE_DOMAIN:
+			add_contained_enum_types(typcache->domainBaseType, enumtypes);
+			break;
+
+		case TYPTYPE_BASE:
+			if (typcache->typsubscript == F_ARRAY_SUBSCRIPT_HANDLER)
+				add_contained_enum_types(typcache->typelem, enumtypes);
+			break;
+
+		case TYPTYPE_COMPOSITE:
+			{
+				TupleDesc	tupdesc = lookup_rowtype_tupdesc(typid, -1);
+
+				for (int i = 0; i < tupdesc->natts; i++)
+				{
+					Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+					if (!att->attisdropped)
+						add_contained_enum_types(att->atttypid, enumtypes);
+				}
+				ReleaseTupleDesc(tupdesc);
+			}
+			break;
+
+		case TYPTYPE_RANGE:
+			add_contained_enum_types(typcache->rngelemtype->type_id, enumtypes);
+			break;
+
+		case TYPTYPE_MULTIRANGE:
+			add_contained_enum_types(typcache->rngtype->type_id, enumtypes);
+			break;
+
+		default:
+			break;
+	}
+}
+
+/*
+ * get_contained_enum_types: find the enum types that are part of a type
+ *
+ * The result is a list of the OIDs of all enum types whose values can be
+ * present in a datum of the given type, at any nesting depth.  That includes
+ * the type itself, if it's an enum.
+ */
+List *
+get_contained_enum_types(Oid typid)
+{
+	List	   *enumtypes = NIL;
+
+	add_contained_enum_types(typid, &enumtypes);
+
+	return enumtypes;
+}
+
+/*
+ * enum_value_walker: find enum values inside a (non-null) datum of any type
+ *
+ * If the type is an enum, or a domain, array, composite, range or multirange
+ * type that contains an enum at any nesting depth, the callback is invoked
+ * for each enum value within the datum.  The walk ends early if the callback
+ * returns true.  The result is true if the walk was ended early.
+ *
+ * We can't look inside base types that store data of other types in their own
+ * format.
+ *
+ * This leaks memory for detoasted and deconstructed values, so callers
+ * processing many values should use a short-lived context.
+ */
+bool
+enum_value_walker(Datum value, Oid typid,
+				  enum_value_callback callback, void *context)
+{
+	TypeCacheEntry *typcache;
+	bool		result = false;
+
+	/* since this function recurses, it could be driven to stack overflow */
+	check_stack_depth();
+
+	/* Built-in types can't contain enums; no need to look at them closer */
+	if (typid < FirstUnpinnedObjectId)
+		return false;
+
+	typcache = lookup_type_cache(typid,
+								 TYPECACHE_RANGE_INFO |
+								 TYPECACHE_MULTIRANGE_INFO |
+								 TYPECACHE_DOMAIN_BASE_INFO);
+
+	switch (typcache->typtype)
+	{
+		case TYPTYPE_ENUM:
+			return callback(typid, DatumGetObjectId(value), context);
+
+		case TYPTYPE_DOMAIN:
+			return enum_value_walker(value, typcache->domainBaseType,
+									 callback, context);
+
+		case TYPTYPE_BASE:
+			if (typcache->typsubscript == F_ARRAY_SUBSCRIPT_HANDLER &&
+				typcache->typelem >= FirstUnpinnedObjectId)
+			{
+				ArrayIterator iterator;
+				Datum		elem;
+				bool		isnull;
+
+				iterator = array_create_iterator(DatumGetArrayTypeP(value),
+												 0, NULL);
+				while (!result && array_iterate(iterator, &elem, &isnull))
+				{
+					if (!isnull)
+						result = enum_value_walker(elem, typcache->typelem,
+												   callback, context);
+				}
+				array_free_iterator(iterator);
+			}
+			break;
+
+		case TYPTYPE_COMPOSITE:
+			{
+				HeapTupleHeader rec;
+				TupleDesc	tupdesc;
+				HeapTupleData tuple;
+				Datum	   *values;
+				bool	   *nulls;
+
+				/*
+				 * Don't deform the datum without need.  That's not only
+				 * cheaper, but also avoids needless failures if its row type
+				 * has been altered since it was created.
+				 */
+				if (get_contained_enum_types(typid) == NIL)
+					break;
+
+				rec = DatumGetHeapTupleHeader(value);
+				tupdesc = lookup_rowtype_tupdesc(HeapTupleHeaderGetTypeId(rec),
+												 HeapTupleHeaderGetTypMod(rec));
+
+				/* Build a temporary HeapTuple control structure */
+				tuple.t_len = HeapTupleHeaderGetDatumLength(rec);
+				ItemPointerSetInvalid(&(tuple.t_self));
+				tuple.t_tableOid = InvalidOid;
+				tuple.t_data = rec;
+
+				values = palloc_array(Datum, tupdesc->natts);
+				nulls = palloc_array(bool, tupdesc->natts);
+				heap_deform_tuple(&tuple, tupdesc, values, nulls);
+
+				for (int i = 0; !result && i < tupdesc->natts; i++)
+				{
+					Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+					if (!att->attisdropped && !nulls[i])
+						result = enum_value_walker(values[i], att->atttypid,
+												   callback, context);
+				}
+
+				pfree(values);
+				pfree(nulls);
+				ReleaseTupleDesc(tupdesc);
+			}
+			break;
+
+		case TYPTYPE_RANGE:
+			{
+				Oid			elemtypid = typcache->rngelemtype->type_id;
+				RangeBound	lower;
+				RangeBound	upper;
+				bool		empty;
+
+				range_deserialize(typcache, DatumGetRangeTypeP(value),
+								  &lower, &upper, &empty);
+				if (!empty && !lower.infinite)
+					result = enum_value_walker(lower.val, elemtypid,
+											   callback, context);
+				if (!result && !empty && !upper.infinite)
+					result = enum_value_walker(upper.val, elemtypid,
+											   callback, context);
+			}
+			break;
+
+		case TYPTYPE_MULTIRANGE:
+			{
+				int32		range_count;
+				RangeType **ranges;
+
+				multirange_deserialize(typcache->rngtype,
+									   DatumGetMultirangeTypeP(value),
+									   &range_count, &ranges);
+				for (int i = 0; !result && i < range_count; i++)
+					result = enum_value_walker(RangeTypePGetDatum(ranges[i]),
+											   typcache->rngtype->type_id,
+											   callback, context);
+			}
+			break;
+
+		default:
+			/* pseudo-types aren't expected here, but contain no enum values */
+			break;
+	}
 
 	return result;
 }

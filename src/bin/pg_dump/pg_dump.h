@@ -42,6 +42,7 @@ typedef enum
 	DO_EXTENSION,
 	DO_TYPE,
 	DO_SHELL_TYPE,
+	DO_ENUM_DISABLE,
 	DO_FUNC,
 	DO_AGG,
 	DO_OPERATOR,
@@ -235,6 +236,18 @@ typedef struct _shellTypeInfo
 
 	TypeInfo   *baseType;		/* back link to associated base type */
 } ShellTypeInfo;
+
+/*
+ * EnumDisableInfo represents the commands to disable values of an enum type.
+ * This has to be restored separately from the type, after everything that
+ * might contain a literal of one of the values.
+ */
+typedef struct _enumDisableInfo
+{
+	DumpableObject dobj;
+
+	const TypeInfo *enumType;	/* back link to associated enum type */
+} EnumDisableInfo;
 
 typedef struct _funcInfo
 {

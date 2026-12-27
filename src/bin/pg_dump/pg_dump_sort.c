@@ -97,8 +97,9 @@ enum dbObjectTypePriorities
 	PRIO_SUBSCRIPTION,
 	PRIO_SUBSCRIPTION_REL,
 	PRIO_DEFAULT_ACL,			/* done in ACL pass */
-	PRIO_EVENT_TRIGGER,			/* must be next to last! */
-	PRIO_REFRESH_MATVIEW		/* must be last! */
+	PRIO_EVENT_TRIGGER,			/* the last three must be in this order! */
+	PRIO_REFRESH_MATVIEW,
+	PRIO_ENUM_DISABLE
 };
 
 /* This table is indexed by enum DumpableObjectType */
@@ -108,6 +109,7 @@ static const int dbObjectTypePriority[] =
 	[DO_EXTENSION] = PRIO_EXTENSION,
 	[DO_TYPE] = PRIO_TYPE,
 	[DO_SHELL_TYPE] = PRIO_TYPE,
+	[DO_ENUM_DISABLE] = PRIO_ENUM_DISABLE,
 	[DO_FUNC] = PRIO_FUNC,
 	[DO_AGG] = PRIO_AGG,
 	[DO_OPERATOR] = PRIO_OPERATOR,
@@ -1687,6 +1689,11 @@ describeDumpableObject(DumpableObject *obj, char *buf, int bufsize)
 		case DO_SHELL_TYPE:
 			snprintf(buf, bufsize,
 					 "SHELL TYPE %s  (ID %d OID %u)",
+					 obj->name, obj->dumpId, obj->catId.oid);
+			return;
+		case DO_ENUM_DISABLE:
+			snprintf(buf, bufsize,
+					 "DISABLED ENUM VALUES %s  (ID %d OID %u)",
 					 obj->name, obj->dumpId, obj->catId.oid);
 			return;
 		case DO_FUNC:

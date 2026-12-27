@@ -22,6 +22,7 @@
 #include "catalog/indexing.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_depend.h"
+#include "catalog/pg_enum.h"
 #include "catalog/pg_extension.h"
 #include "catalog/pg_type.h"
 #include "catalog/partition.h"
@@ -777,6 +778,16 @@ dependencyLockAndCheckObject(Oid classId, Oid objectId)
 
 		/* Assume we should lock the whole object not a sub-object */
 		LockDatabaseObject(classId, objectId, 0, AccessShareLock);
+
+		/*
+		 * The pg_enum row of a dropped enum value stays around, so finding it
+		 * is not enough to know that the value still exists.
+		 */
+		if (classId == EnumRelationId && EnumValueIsDropped(objectId))
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_OBJECT),
+					 errmsg("referenced %s was concurrently dropped",
+							get_object_class_descr(classId))));
 
 		/*
 		 * Check that the object still exists.  If the catalog has a suitable

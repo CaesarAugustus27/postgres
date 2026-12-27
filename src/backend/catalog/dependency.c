@@ -37,6 +37,7 @@
 #include "catalog/pg_database.h"
 #include "catalog/pg_default_acl.h"
 #include "catalog/pg_depend.h"
+#include "catalog/pg_enum.h"
 #include "catalog/pg_event_trigger.h"
 #include "catalog/pg_extension.h"
 #include "catalog/pg_foreign_data_wrapper.h"
@@ -82,6 +83,7 @@
 #include "parser/parsetree.h"
 #include "rewrite/rewriteRemove.h"
 #include "storage/lmgr.h"
+#include "utils/enum.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
@@ -141,6 +143,7 @@ typedef struct
 {
 	ObjectAddresses *addrs;		/* addresses being accumulated */
 	List	   *rtables;		/* list of rangetables to resolve Vars */
+	bool		skip_enum_values;	/* ignore enum values in constants? */
 } find_expr_references_context;
 
 
@@ -1462,6 +1465,10 @@ doDeletion(const ObjectAddress *object, int flags)
 			RemovePublicationById(object->objectId);
 			break;
 
+		case EnumRelationId:
+			RemoveEnumValueById(object->objectId);
+			break;
+
 		case CastRelationId:
 		case CollationRelationId:
 		case ConversionRelationId:
@@ -1617,7 +1624,7 @@ void
 collectDependenciesOfExpr(ObjectAddresses *addrs,
 						  Node *expr, List *rtable)
 {
-	find_expr_references_context context;
+	find_expr_references_context context = {0};
 
 	context.addrs = addrs;
 
@@ -1652,7 +1659,7 @@ recordDependencyOnSingleRelExpr(const ObjectAddress *depender,
 								DependencyType self_behavior,
 								bool reverse_self)
 {
-	find_expr_references_context context;
+	find_expr_references_context context = {0};
 	RangeTblEntry rte = {0};
 
 	if (expr == NULL)
@@ -1809,7 +1816,7 @@ CheckUsageOnTypesInExpr(Node *expr, List *rtable, Oid roleid)
 void
 CheckUsageOnTypesInSingleRelExpr(Node *expr, Oid relId, Oid roleid)
 {
-	find_expr_references_context context;
+	find_expr_references_context context = {0};
 	RangeTblEntry rte = {0};
 
 	if (expr == NULL)
@@ -1853,15 +1860,24 @@ CheckUsageOnTypesInSingleRelExpr(Node *expr, Oid relId, Oid roleid)
 bool
 CheckTypeDependencyInExpr(Node *expr, List *rtable, Oid typeId)
 {
-	ObjectAddresses *addrs = new_object_addresses();
+	find_expr_references_context context = {0};
 	ObjectAddress typeAddr;
 	bool		result;
 
-	collectDependenciesOfExpr(addrs, expr, rtable);
+	context.addrs = new_object_addresses();
+	context.rtables = list_make1(rtable);
+
+	/*
+	 * We might be called because the type is being altered, so constants of
+	 * the type could be unreadable already.  Don't try to look inside them.
+	 */
+	context.skip_enum_values = true;
+
+	find_expr_references_walker(expr, &context);
 
 	ObjectAddressSet(typeAddr, TypeRelationId, typeId);
-	result = object_address_present(&typeAddr, addrs);
-	free_object_addresses(addrs);
+	result = object_address_present(&typeAddr, context.addrs);
+	free_object_addresses(context.addrs);
 
 	return result;
 }
@@ -1920,6 +1936,20 @@ add_target_column_dependencies(List *targetList, Oid relid,
 		add_object_address(RelationRelationId, relid, tle->resno,
 						   context->addrs);
 	}
+}
+
+/*
+ * enum_value_walker callback to record a dependency on an enum value
+ */
+static bool
+add_enum_value_reference(Oid enumtypoid, Oid enumval, void *context)
+{
+	ObjectAddresses *addrs = (ObjectAddresses *) context;
+
+	if (SearchSysCacheExists1(ENUMOID, ObjectIdGetDatum(enumval)))
+		add_object_address(EnumRelationId, enumval, 0, addrs);
+
+	return false;
 }
 
 /*
@@ -2101,6 +2131,18 @@ find_expr_references_walker(Node *node,
 							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							 errmsg("constant of the type %s cannot be used here",
 									"regdatabase")));
+					break;
+
+				default:
+
+					/*
+					 * Similarly, if the constant is an enum value or contains
+					 * some, add references to those.
+					 */
+					if (!context->skip_enum_values)
+						enum_value_walker(con->constvalue, con->consttype,
+										  add_enum_value_reference,
+										  context->addrs);
 					break;
 			}
 		}

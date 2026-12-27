@@ -2306,6 +2306,7 @@ stringify_grant_objtype(ObjectType objtype)
 		case OBJECT_DEFAULT:
 		case OBJECT_DEFACL:
 		case OBJECT_DOMCONSTRAINT:
+		case OBJECT_ENUM_VALUE:
 		case OBJECT_EVENT_TRIGGER:
 		case OBJECT_EXTENSION:
 		case OBJECT_FOREIGN_TABLE:
@@ -2390,6 +2391,7 @@ stringify_adefprivs_objtype(ObjectType objtype)
 		case OBJECT_DEFAULT:
 		case OBJECT_DEFACL:
 		case OBJECT_DOMCONSTRAINT:
+		case OBJECT_ENUM_VALUE:
 		case OBJECT_EVENT_TRIGGER:
 		case OBJECT_EXTENSION:
 		case OBJECT_FOREIGN_TABLE:

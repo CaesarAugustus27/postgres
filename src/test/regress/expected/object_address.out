@@ -105,7 +105,7 @@ BEGIN
         ('materialized view'), ('foreign table'),
         ('table column'), ('foreign table column'),
         ('aggregate'), ('function'), ('procedure'), ('type'), ('cast'),
-        ('table constraint'), ('domain constraint'), ('conversion'), ('default value'),
+        ('table constraint'), ('domain constraint'), ('enum value'), ('conversion'), ('default value'),
         ('operator'), ('operator class'), ('operator family'), ('rule'), ('trigger'),
         ('text search parser'), ('text search dictionary'),
         ('text search template'), ('text search configuration'),
@@ -218,6 +218,12 @@ WARNING:  error for domain constraint,{addr_nsp,zwei},{}: name list length must 
 WARNING:  error for domain constraint,{addr_nsp,zwei},{integer}: name list length must be exactly 1
 WARNING:  error for domain constraint,{eins,zwei,drei},{}: name list length must be exactly 1
 WARNING:  error for domain constraint,{eins,zwei,drei},{integer}: name list length must be exactly 1
+WARNING:  error for enum value,{eins},{}: argument list length must be exactly 1
+WARNING:  error for enum value,{eins},{integer}: type "eins" does not exist
+WARNING:  error for enum value,{addr_nsp,zwei},{}: name list length must be exactly 1
+WARNING:  error for enum value,{addr_nsp,zwei},{integer}: name list length must be exactly 1
+WARNING:  error for enum value,{eins,zwei,drei},{}: name list length must be exactly 1
+WARNING:  error for enum value,{eins,zwei,drei},{integer}: name list length must be exactly 1
 WARNING:  error for conversion,{eins},{}: conversion "eins" does not exist
 WARNING:  error for conversion,{eins},{integer}: conversion "eins" does not exist
 WARNING:  error for conversion,{addr_nsp,zwei},{}: conversion "addr_nsp.zwei" does not exist
@@ -422,6 +428,7 @@ WITH objects (type, name, args) AS (VALUES
     ('collation', '{default}', '{}'),
     ('table constraint', '{addr_nsp, gentable, a_chk}', '{}'),
     ('domain constraint', '{addr_nsp.gendomain}', '{domconstr}'),
+    ('enum value', '{addr_nsp.genenum}', '{two}'),
     ('conversion', '{pg_catalog, koi8_r_to_utf8}', '{}'),
     ('default value', '{addr_nsp, gentable, b}', '{}'),
     ('language', '{plpgsql}', '{}'),
@@ -507,6 +514,7 @@ operator family|pg_catalog|integer_ops|pg_catalog.integer_ops USING btree|t
 policy|NULL|NULL|genpol on addr_nsp.gentable|t
 statistics object|addr_nsp|gentable_stat|addr_nsp.gentable_stat|t
 collation|pg_catalog|"default"|pg_catalog."default"|t
+enum value|NULL|NULL|'two' of addr_nsp.genenum|t
 transform|NULL|NULL|for integer language sql|t
 text search dictionary|addr_nsp|addr_ts_dict|addr_nsp.addr_ts_dict|t
 text search parser|addr_nsp|addr_ts_prs|addr_nsp.addr_ts_prs|t
@@ -576,6 +584,7 @@ WITH objects (classid, objid, objsubid) AS (VALUES
     ('pg_cast'::regclass, 0, 0), -- no cast
     ('pg_collation'::regclass, 0, 0), -- no collation
     ('pg_constraint'::regclass, 0, 0), -- no constraint
+    ('pg_enum'::regclass, 0, 0), -- no enum value
     ('pg_conversion'::regclass, 0, 0), -- no conversion
     ('pg_attrdef'::regclass, 0, 0), -- no default attribute
     ('pg_language'::regclass, 0, 0), -- no language
@@ -652,6 +661,7 @@ ORDER BY objects.classid, objects.objid, objects.objsubid;
 ("(""statistics object"",,,)")|("(""statistics object"",,)")|NULL
 ("(collation,,,)")|("(collation,,)")|NULL
 ("(""event trigger"",,,)")|("(""event trigger"",,)")|NULL
+("(""enum value"",,,)")|("(""enum value"",,)")|NULL
 ("(transform,,,)")|("(transform,,)")|NULL
 ("(""text search dictionary"",,,)")|("(""text search dictionary"",,)")|NULL
 ("(""text search parser"",,,)")|("(""text search parser"",,)")|NULL

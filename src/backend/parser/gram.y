@@ -6690,7 +6690,7 @@ enum_val_list:	Sconst
 
 /*****************************************************************************
  *
- *	ALTER TYPE enumtype ADD ...
+ *	ALTER TYPE enumtype { ADD | RENAME | ENABLE | DISABLE | DROP } VALUE ...
  *
  *****************************************************************************/
 
@@ -6699,6 +6699,7 @@ AlterEnumStmt:
 			{
 				AlterEnumStmt *n = makeNode(AlterEnumStmt);
 
+				n->kind = ALTER_ENUM_ADD_VALUE;
 				n->typeName = $3;
 				n->oldVal = NULL;
 				n->newVal = $7;
@@ -6711,6 +6712,7 @@ AlterEnumStmt:
 			{
 				AlterEnumStmt *n = makeNode(AlterEnumStmt);
 
+				n->kind = ALTER_ENUM_ADD_VALUE;
 				n->typeName = $3;
 				n->oldVal = NULL;
 				n->newVal = $7;
@@ -6723,6 +6725,7 @@ AlterEnumStmt:
 			{
 				AlterEnumStmt *n = makeNode(AlterEnumStmt);
 
+				n->kind = ALTER_ENUM_ADD_VALUE;
 				n->typeName = $3;
 				n->oldVal = NULL;
 				n->newVal = $7;
@@ -6735,6 +6738,7 @@ AlterEnumStmt:
 			{
 				AlterEnumStmt *n = makeNode(AlterEnumStmt);
 
+				n->kind = ALTER_ENUM_RENAME_VALUE;
 				n->typeName = $3;
 				n->oldVal = $6;
 				n->newVal = $8;
@@ -6743,32 +6747,33 @@ AlterEnumStmt:
 				n->skipIfNewValExists = false;
 				$$ = (Node *) n;
 			}
-		 | ALTER TYPE_P any_name DROP VALUE_P Sconst
+		 | ALTER TYPE_P any_name ENABLE_P VALUE_P Sconst
 			{
-				/*
-				 * The following problems must be solved before this can be
-				 * implemented:
-				 *
-				 * - There must be no instance of the target value in
-				 *   any table.
-				 *
-				 * - The value must not appear in any catalog metadata,
-				 *   such as stored view expressions or column defaults.
-				 *
-				 * - The value must not appear in any non-leaf page of a
-				 *   btree (and similar issues with other index types).
-				 *   This is problematic because a value could persist
-				 *   there long after it's gone from user-visible data.
-				 *
-				 * - Concurrent sessions must not be able to insert the
-				 *   value while the preceding conditions are being checked.
-				 *
-				 * - Possibly more...
-				 */
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("dropping an enum value is not implemented"),
-						 parser_errposition(@4)));
+				AlterEnumStmt *n = makeNode(AlterEnumStmt);
+
+				n->kind = ALTER_ENUM_ENABLE_VALUE;
+				n->typeName = $3;
+				n->oldVal = $6;
+				$$ = (Node *) n;
+			}
+		 | ALTER TYPE_P any_name DISABLE_P VALUE_P Sconst
+			{
+				AlterEnumStmt *n = makeNode(AlterEnumStmt);
+
+				n->kind = ALTER_ENUM_DISABLE_VALUE;
+				n->typeName = $3;
+				n->oldVal = $6;
+				$$ = (Node *) n;
+			}
+		 | ALTER TYPE_P any_name DROP VALUE_P Sconst opt_drop_behavior
+			{
+				AlterEnumStmt *n = makeNode(AlterEnumStmt);
+
+				n->kind = ALTER_ENUM_DROP_VALUE;
+				n->typeName = $3;
+				n->oldVal = $6;
+				n->behavior = $7;
+				$$ = (Node *) n;
 			}
 		 ;
 

@@ -36,6 +36,12 @@ CATALOG(pg_enum,3501,EnumRelationId)
 	Oid			enumtypid BKI_LOOKUP(pg_type);	/* OID of owning enum type */
 	float4		enumsortorder;	/* sort position of this enum value */
 	NameData	enumlabel;		/* text representation of enum value */
+	char		enumstatus;		/* see ENUMSTATUS_xxx constants below */
+
+#ifdef CATALOG_VARLEN			/* nullable fields start here */
+	NameData	enumoldlabel BKI_FORCE_NULL;	/* label the value had before
+												 * it was dropped, else NULL */
+#endif
 } FormData_pg_enum;
 
 END_CATALOG_STRUCT
@@ -46,6 +52,21 @@ END_CATALOG_STRUCT
  * ----------------
  */
 typedef FormData_pg_enum *Form_pg_enum;
+
+#ifdef EXPOSE_TO_CLIENT_CODE
+
+/*
+ * Symbolic values for enumstatus column
+ *
+ * A disabled value is not accepted as input anymore, but is otherwise fully
+ * functional.  A dropped value must not be used by anything, but we have to
+ * keep its pg_enum row as long as the type exists; see RemoveEnumValueById().
+ */
+#define		  ENUMSTATUS_ENABLED	'e'
+#define		  ENUMSTATUS_DISABLED	'd'
+#define		  ENUMSTATUS_DROPPED	'x'
+
+#endif							/* EXPOSE_TO_CLIENT_CODE */
 
 DECLARE_UNIQUE_INDEX_PKEY(pg_enum_oid_index, 3502, EnumOidIndexId, pg_enum, btree(oid oid_ops));
 DECLARE_UNIQUE_INDEX(pg_enum_typid_label_index, 3503, EnumTypIdLabelIndexId, pg_enum, btree(enumtypid oid_ops, enumlabel name_ops));
@@ -64,6 +85,12 @@ extern void AddEnumLabel(Oid enumTypeOid, const char *newVal,
 						 bool skipIfExists);
 extern void RenameEnumLabel(Oid enumTypeOid,
 							const char *oldVal, const char *newVal);
+extern void SetEnumLabelEnabled(Oid enumTypeOid, const char *label,
+								bool enable);
+extern Oid	get_enum_value_oid(Oid enumTypeOid, const char *label,
+							   bool missing_ok);
+extern void RemoveEnumValueById(Oid enumValueOid);
+extern bool EnumValueIsDropped(Oid enumValueOid);
 extern bool EnumUncommitted(Oid enum_id);
 extern Size EstimateUncommittedEnumsSpace(void);
 extern void SerializeUncommittedEnums(void *space, Size size);
